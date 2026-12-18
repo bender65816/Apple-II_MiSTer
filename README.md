@@ -1,5 +1,7 @@
 # [Apple IIe](https://en.wikipedia.org/wiki/Apple_IIe) for [MiSTer](https://github.com/MiSTer-devel/Main_MiSTer/wiki)
 
+> **Prebuilt Beta Bitstream (`bender65816/Apple-II_MiSTer`)**: Grab [`releases/Apple-II-bender-beta_20261217.rbf`](releases/Apple-II-bender-beta_20261217.rbf) and see [`releases/README.md`](releases/README.md) for checksums, installation steps, and the full **Applied Engineering Phasor (12-Voice) / Mockingboard / Echo+ + Dual SSI-263AP & Votrax SC-01A Speech** changelog.
+
 This is a MiSTer port of the Apple IIe core from MiST.
 
 ## Description
