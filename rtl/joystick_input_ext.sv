@@ -30,7 +30,9 @@ module joystick_input_ext #(
 ) (
 	input  wire        clk,
 	input  wire        reset,
+	/* verilator lint_off UNUSEDSIGNAL */
 	input  wire [15:0] joystick_digital,
+	/* verilator lint_on UNUSEDSIGNAL */
 	input  wire [15:0] joystick_analog,
 	input  wire  [7:0] paddle,
 	input  wire        swap_axes,
@@ -43,35 +45,42 @@ module joystick_input_ext #(
 );
 
 localparam integer RELATIVE_UPDATE_BITS = $clog2(RELATIVE_UPDATE_CYCLES);
+localparam [RELATIVE_UPDATE_BITS-1:0] RELATIVE_UPDATE_MAX =
+	RELATIVE_UPDATE_CYCLES[RELATIVE_UPDATE_BITS-1:0] - {{(RELATIVE_UPDATE_BITS-1){1'b0}}, 1'b1};
 
 wire [7:0] paddle_value = {~paddle[7], paddle[6:0]};
 wire [15:0] axes = swap_axes ? joystick_analog :
 	{joystick_analog[7:0], joystick_analog[15:8]};
 
-// Paddle path shaping (absolute only; the relative ladder reads `axes` directly): deadzone removes center jitter,
-// and saturating gain brings the ~70% diagonal of a circular-gate thumbstick to full scale for PDL-thresholding games.
+// Paddle path shaping (absolute only; the relative ladder reads `axes` directly):
+// deadzone removes center jitter, and saturating 22/16 (1.375x) gain brings
+// circular-gate thumbstick diagonals to full scale. Exact shift-add:
+// floor(22*dz/16) = dz + floor(3*dz/8) = dz + ((dz + (dz <<< 1)) >>> 3).
 localparam signed [7:0] ANALOG_DEADZONE = 8'sd4;
-localparam signed [5:0] ANALOG_GAIN_NUM = 6'sd22; // gain = NUM/16 (1.375x)
-function automatic signed [8:0] analog_shape;
+function automatic [7:0] analog_shape;
 	input signed [7:0] v;
 	reg signed [7:0]  dz;
-	reg signed [15:0] scaled;
+	reg signed [9:0]  dz_ext;
+	reg signed [9:0]  dz3;
+	reg signed [9:0]  scaled;
 	begin
 		if (v > ANALOG_DEADZONE)       dz = v - ANALOG_DEADZONE;
 		else if (v < -ANALOG_DEADZONE) dz = v + ANALOG_DEADZONE;
 		else                           dz = 8'sd0;
-		scaled = (dz * ANALOG_GAIN_NUM) >>> 4;
-		if (scaled > 16'sd127)         analog_shape = 9'sd127;
-		else if (scaled < -16'sd128)   analog_shape = -9'sd128;
-		else                           analog_shape = scaled[8:0];
+		dz_ext = {{2{dz[7]}}, dz};
+		dz3    = dz_ext + (dz_ext <<< 1);
+		scaled = dz_ext + (dz3 >>> 3);
+		if (scaled > 10'sd127)         analog_shape = 8'h7F;
+		else if (scaled < -10'sd128)   analog_shape = 8'h80;
+		else                           analog_shape = scaled[7:0];
 	end
 endfunction
-wire signed [8:0] axis_x_shaped = analog_shape($signed(axes[15:8]));
-wire signed [8:0] axis_y_shaped = analog_shape($signed(axes[7:0]));
+wire [7:0] axis_x_shaped = analog_shape($signed(axes[15:8]));
+wire [7:0] axis_y_shaped = analog_shape($signed(axes[7:0]));
 
 wire [15:0] absolute_untrimmed = {
-	paddle_as_x ? paddle_value : axis_x_shaped[7:0],
-	paddle_as_y ? paddle_value : axis_y_shaped[7:0]
+	paddle_as_x ? paddle_value : axis_x_shaped,
+	paddle_as_y ? paddle_value : axis_y_shaped
 };
 
 reg signed [7:0] x_center_offset;
@@ -133,11 +142,11 @@ wire relative_active = (mode != MODE_ABSOLUTE);
 reg signed [4:0] base_x_delta;
 reg signed [4:0] base_y_analog_delta;
 
-reg [RELATIVE_UPDATE_BITS-1:0] relative_update_counter = 0;
-reg signed [8:0] relative_x = 0;
-reg signed [8:0] relative_y = 0;
-reg              relative_active_d = 1'b0;
-reg       [2:0]  mode_d = MODE_ABSOLUTE;
+reg [RELATIVE_UPDATE_BITS-1:0] relative_update_counter;
+reg signed [8:0] relative_x;
+reg signed [8:0] relative_y;
+reg              relative_active_d;
+reg       [2:0]  mode_d;
 
 // X-center offset for the relative path, re-derived in raw axis units because
 // the ladder reads the unshaped axis.
@@ -241,10 +250,22 @@ wire           y_dir =  joystick_digital[2] && !joystick_digital[3];
 wire x_hold_now = relative_active && (mode == MODE_RAMP) && x_is_dpad;
 wire y_hold_now = relative_active && (mode == MODE_RAMP) && y_is_dpad;
 
-reg [6:0] ramp_x_steps = 7'd0;
-reg [6:0] ramp_y_steps = 7'd0;
-reg       ramp_x_dir   = 1'b0;
-reg       ramp_y_dir   = 1'b0;
+reg [6:0] ramp_x_steps;
+reg [6:0] ramp_y_steps;
+reg       ramp_x_dir;
+reg       ramp_y_dir;
+
+initial begin
+	relative_update_counter = 0;
+	relative_x              = 9'sd0;
+	relative_y              = 9'sd0;
+	relative_active_d       = 1'b0;
+	mode_d                  = MODE_ABSOLUTE;
+	ramp_x_steps            = 7'd0;
+	ramp_y_steps            = 7'd0;
+	ramp_x_dir              = 1'b0;
+	ramp_y_dir              = 1'b0;
+end
 
 // Same direction as the held throw keeps climbing; a reversal restarts.
 wire x_continue = x_hold_now && (ramp_x_steps != 7'd0) && (x_dir == ramp_x_dir);
@@ -276,10 +297,22 @@ wire signed [3:0] x_mult = (mode == MODE_RAMP) ? (x_is_dpad ? ramp_mult(x_press)
 wire signed [3:0] y_mult = (mode == MODE_RAMP) ? (y_is_dpad ? ramp_mult(y_press) : 4'sd1)
                      : (mode == MODE_FAST)    ? 4'sd2
                      :                          4'sd1;
-// Both operands are signed so a negative delta scales with its sign; a mixed
-// signed/unsigned product would truncate.
-wire signed [7:0] x_delta = base_x_delta * x_mult;
-wire signed [7:0] y_delta = base_y_delta * y_mult;
+// Gain multiplier is always 1, 2, or 3; shift-add avoids DSP inference.
+function automatic signed [7:0] scale_delta;
+	input signed [4:0] d;
+	input signed [3:0] m;
+	reg signed [7:0] dext;
+	begin
+		dext = {{3{d[4]}}, d};
+		case (m)
+			4'sd2:   scale_delta = dext <<< 1;
+			4'sd3:   scale_delta = dext + (dext <<< 1);
+			default: scale_delta = dext;
+		endcase
+	end
+endfunction
+wire signed [7:0] x_delta = scale_delta(base_x_delta, x_mult);
+wire signed [7:0] y_delta = scale_delta(base_y_delta, y_mult);
 
 // Spring neutral comes from the ladder's own deadband, not a new threshold.
 wire x_neutral = (x_delta == 8'sd0);
@@ -306,11 +339,14 @@ wire signed [9:0] relative_x_next =
 wire signed [9:0] relative_y_next =
 	{relative_y[8], relative_y} + {{2{y_delta[7]}}, y_delta};
 
-// donor verbatim
-wire signed [8:0] relative_x_output = relative_x[8] ?
-	(relative_x + 9'sd1) >>> 1 : relative_x >>> 1;
-wire signed [8:0] relative_y_output = relative_y[8] ?
-	(relative_y + 9'sd1) >>> 1 : relative_y >>> 1;
+function automatic [7:0] half_toward_zero;
+	input signed [8:0] v;
+	begin
+		half_toward_zero = v[8] ? (v[8:1] + {7'd0, v[0]}) : v[8:1];
+	end
+endfunction
+wire [7:0] relative_x_output = half_toward_zero(relative_x);
+wire [7:0] relative_y_output = half_toward_zero(relative_y);
 
 always @(posedge clk) begin
 	relative_active_d <= relative_active;
@@ -328,7 +364,7 @@ always @(posedge clk) begin
 		ramp_y_steps <= 0;
 		relative_update_counter <= 0;
 	end else if (relative_active) begin
-		if (relative_update_counter == RELATIVE_UPDATE_CYCLES - 1) begin
+		if (relative_update_counter == RELATIVE_UPDATE_MAX) begin
 			relative_update_counter <= 0;
 			// A neutral Spring axis returns toward centre; all other cases integrate.
 			relative_x <= (mode == MODE_SPRING && x_neutral) ?
@@ -368,9 +404,8 @@ always @(posedge clk) begin
 	end
 end
 
-// donor verbatim
 assign joy_an = relative_active ?
-	{relative_x_output[7:0], relative_y_output[7:0]} : absolute_axes;
+	{relative_x_output, relative_y_output} : absolute_axes;
 assign joy = joystick_digital[7:0] &
 	{2'b11, 2'b11, {2{~|axes[7:0]}}, {2{~|axes[15:8]}}};
 
