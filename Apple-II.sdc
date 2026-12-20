@@ -22,3 +22,6 @@ if {[get_collection_size $apple2_gamma_capture_regs] == 0} {
 
 set_multicycle_path -from $apple2_pixel_clock -to $apple2_gamma_capture_regs -setup 4
 set_multicycle_path -from $apple2_pixel_clock -to $apple2_gamma_capture_regs -hold 3
+
+# Explicitly decouple core PLL clocks from asynchronous clocks (e.g. 100 MHz spi_sck).
+set_clock_groups -asynchronous -group [get_clocks {emu|pll|*|divclk}]
