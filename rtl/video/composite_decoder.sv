@@ -1,36 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Jamie Blanks
 
-// Portable NTSC composite decoder.
-//
-// In the Apple II core the vertical timing is NOT recovered from the
-// waveform: vs/vb take the machine's flags; HBL is tuned to this core's line.
+// SMPTE-170M / RS-170A NTSC composite decoder (14.318 MHz, 4x fsc sample domain).
+// Vertical flags pass through from the Apple II timing generator (Jim Sather,
+// Understanding the Apple IIe, Ch. 3 & Ch. 8).
 
 module composite_decoder #(
-	// Samples per subcarrier cycle. Must be EVEN, so that the notch delay
-	// SPC/2 is a whole number of samples and lands exactly half a cycle back.
-	// Pick a sample clock that is a whole multiple of the subcarrier.
-	parameter SPC = 4,   // Apple II: 14.318 MHz / (4 x 3.579545 MHz)
-	// Subcarrier phase re-anchored at each LOCKED line start: the value the
-	// accumulator naturally holds at that edge (0x000000, pre-update).
+	parameter SPC = 4,
 	parameter PHASE_SYNC_RISE = 24'h000000,
-	// Line counter width. The comb's line store is 2^HCNT_W samples deep, so
-	// it must cover a whole line when the comb is used.
 	parameter HCNT_W = 10,
-	// Luma low-pass boxcar length after the notch (1 = none): SPC/2 nulls
-	// the even subcarrier harmonics and rolls luma off near 3 MHz.
 	parameter LUMA_LP = 1,
-	// Decoded samples per output pixel, a power of two. The pixel enable is
-	// phase locked to the line so a scaler sees a stable grid.
 	parameter PIX_DIV = 1,
-	// Demodulation axes: degrees from the burst to the first axis, in 256ths
-	// of a turn; AXIS=0 aligns I with the measured burst (legacy frame).
 	parameter AXIS = 0,
-	// Q demodulator sign: 1 negates q_dem (global: box and burst), mirroring
-	// the frame across the I axis; 0 = the legacy decoder's frame.
 	parameter Q_NEG = 0,
-	// Axis-to-RGB matrix, signed Q8. Defaults: the NTSC YIQ set
-	// (R = Y + .956 I + .621 Q, G = Y - .272 I - .647 Q, B = Y - 1.106 I + 1.703 Q).
+	// SMPTE-170M / NTSC YIQ-to-RGB matrix in signed Q8:
+	//   R = Y + 0.956*I + 0.621*Q
+	//   G = Y - 0.272*I - 0.647*Q
+	//   B = Y - 1.106*I + 1.703*Q
 	parameter signed [17:0] MAT_RI = 18'sd245,
 	parameter signed [17:0] MAT_RQ = 18'sd159,
 	parameter signed [17:0] MAT_GI = -18'sd70,
@@ -40,52 +26,23 @@ module composite_decoder #(
 )(
 	input                clk,
 	input                reset,
-	input                ce,          // one composite sample
-
-	// Signed Q2.21 volts: 1.0 = 1.0V. Any DC reference: sync is separated
-	// from the waveform and black is clamped off the back porch.
+	input                ce,
 	input  signed [23:0] comp,
-
-	// Machine vsync/vertical-blanking flags (sample domain, the legacy
-	// vs_in/vb_in), passed through the LAT pipeline to become vs_out/vb_out.
 	input                vs,
 	input                vb,
-
-	input          [7:0] sat,         // 128 = unity
-	input          [7:0] hue,         // 256 = one full cycle
-	input          [3:0] chroma_trail,  // one-pole chroma tail, 2^n samples,
-	                                  // 0 = off; luma delayed to match
-
-	// Sharpness: aperture correction, luma peaking near 3 MHz by up to about
-	// 9 dB at 15, the set's sharpness knob. 0 leaves luma as filtered.
+	input          [7:0] sat,
+	input          [7:0] hue,
+	input          [3:0] chroma_trail,
 	input          [3:0] sharpness,
-
-	// Black stretch: pull each frame's darkest content toward black by this
-	// fraction (0 off, 1 quarter, 2 half, 3 three quarters).
 	input          [1:0] black_stretch,
-
-	// Brightness: how far below blanking black sits, signed Q2.13 volts
-	// (0 = at blanking; -439 for the NTSC-M 7.5 IRE pedestal).
 	input  signed [15:0] brightness,
-
-	// Contrast: volts-to-white gain, Q16, applied after brightness:
-	// 65536*255 / (white * 8192), 2857 for the NTSC 0.714 V white.
 	input         [15:0] contrast,
-
-	// I mirror: negate the I axis (Apple II chirality fix, as the legacy
-	// decoder's i_mirror=1); the hue knob (a pure rotation) cannot correct it.
-	input          i_mirror,
-
-	// Color kill (per scanline): monochrome line (encoder suppressed the burst)
-	// - gates the comb and zeroes the burst-locked chroma gain.
-	input          color_line,
-
-	// Luma/chroma separation: 0 notch, 1 two-line comb, 2 adaptive comb
-	// that falls back to the notch where adjacent lines differ.
+	input                i_mirror,
+	input                color_line,
 	input          [1:0] comb_mode,
 
-	output logic         ce_out,     // one decoded sample
-	output logic         pix_out,    // one output pixel
+	output logic         ce_out,
+	output logic         pix_out,
 	output logic         hs_out,
 	output logic         vs_out,
 	output logic         hb_out,
@@ -95,44 +52,38 @@ module composite_decoder #(
 	output logic   [7:0] b_out
 );
 
-localparam HALFC     = SPC / 2;
-localparam [31:0] PHASE_INC = 32'd16777216 / SPC;  // 2^24 per subcarrier cycle
+localparam HALFC       = SPC / 2;
+localparam [31:0] PHASE_INC  = 32'd16777216 / SPC;
 localparam [31:0] PHASE_FRAC = 32'd16777216 % SPC;
 localparam PHASE_REM_W = $clog2(SPC);
-localparam [31:0] BOX_RECIP = 32'd65536 / SPC;     // boxcar divide, avoids /SPC
+localparam [31:0] BOX_RECIP  = 32'd65536 / SPC;
 
-localparam BURST_ACC  = 32;   // burst samples averaged, power of two
-localparam BURST_SH   = 5;
-localparam CLAMP_ACC  = 16;   // back-porch samples averaged for black
-localparam CLAMP_SH   = 4;
+localparam BURST_ACC = 32;
+localparam BURST_SH  = 5;
+localparam CLAMP_ACC = 16;
+localparam CLAMP_SH  = 4;
 
-
-function automatic integer tenths_us(input integer t);   // samples in t/10 us
+function automatic integer tenths_us(input integer t);
 	tenths_us = (SPC * 3579545 / 1000) * t / 10000;
 endfunction
-localparam [10:0] HS_WIDTH    = 11'(tenths_us(47));   // regenerated HS pulse
-	// Burst reference window start (hpos). The start phase must match
-	// apple_composite's injected burst (hcnt 8 = hpos 74, legacy parity).
-	localparam [10:0] BURST_GATE  = 11'd74;
-localparam [10:0] CLAMP_GATE  = 11'(tenths_us(99));   // Apple: black measured from here (141)
-// Apple II line geometry, hcnt samples (hcnt 0 = 2 samples after the sync
-// edge): 912-sample line; post-sync HBL 0..219, active 220..779, pre-sync 780..911.
-localparam [10:0] HB_END      = 11'(tenths_us(154));   // Apple: 220 (HBL end, post-sync)
-localparam [HCNT_W-1:0] FRONT_PORCH = HCNT_W'(132);    // Apple: 132; (124 widened the DE 8 right and decoded the porch as a purple right-edge seam)
 
-localparam signed [23:0] SLICE = 24'sd209715;
+localparam [10:0]       HS_WIDTH    = 11'(tenths_us(47));
+localparam [10:0]       BURST_GATE  = 11'd74;
+localparam [10:0]       CLAMP_GATE  = 11'(tenths_us(99));
+localparam [10:0]       HB_END      = 11'(tenths_us(154));
+localparam [HCNT_W-1:0] FRONT_PORCH = HCNT_W'(132);
+
+localparam signed [23:0] SLICE     = 24'sd209715;
 localparam signed [23:0] TIP_DECAY = 24'sd2;
 
-// chroma and timing paths.
-localparam LP_DLY = (LUMA_LP > 1) ? (LUMA_LP + 2) / 2 : 0;
-// Peaking taps sit this far apart, putting the peak near 3 MHz.
-localparam PK_SPAN = SPC / 2 + 1;
+localparam LP_DLY    = (LUMA_LP > 1) ? (LUMA_LP + 2) / 2 : 0;
+localparam PK_SPAN   = SPC / 2 + 1;
 localparam ALIGN_DLY = LP_DLY + PK_SPAN;
-localparam [31:0] LP_RECIP = 32'd65536 / LUMA_LP;
-localparam [31:0] MIN_MAG2 = 32'd16384;
-localparam               BURST_SHIFT = 8;
-localparam [7:0]         BURST_CONV  = 8'(AXIS);
-localparam [31:0]        DIV_NUM     = 32'h49F700A6;
+localparam [31:0] LP_RECIP    = 32'd65536 / LUMA_LP;
+localparam [31:0] MIN_MAG2    = 32'd16384;
+localparam        BURST_SHIFT = 8;
+localparam [7:0]  BURST_CONV  = 8'(AXIS);
+localparam [31:0] DIV_NUM     = 32'h49F700A6;
 
 function automatic signed [15:0] sat16(input signed [17:0] v);
 	if      (v >  18'sd32767) sat16 =  16'sd32767;
@@ -154,9 +105,9 @@ end else if (ce) begin
 	sync_d <= sync_l;
 end
 
-wire line_start = sync_l && ~sync_d;   // leading edge of sync
+wire line_start = sync_l && ~sync_d;
 
-wire  [9:0] hpos;   // saturated for the window compares
+wire [9:0] hpos;
 generate
 	if (HCNT_W > 10) begin : hpos_sat
 		assign hpos = |hcnt[HCNT_W-1:10] ? 10'h3ff : hcnt[9:0];
@@ -184,12 +135,8 @@ end else if (ce) begin
 	end
 end
 
-// Vertical timing: the machine's vs/vb flags pass straight through to
-// vs_out/vb_out (LAT-shifted, as the legacy vs_in/vb_in) - not regenerated.
-
 wire hs_i = ({1'b0, hpos} < HS_WIDTH);
 wire hb_i = ({1'b0, hpos} < HB_END) || (hcnt >= front_at);
-
 
 logic signed [28:0] black_acc;
 logic signed [23:0] black;
@@ -203,29 +150,28 @@ always_ff @(posedge clk) if (reset) begin
 	black <= 24'sd0;
 	c16 <= 16'sd0;
 end else if (ce) begin
-	if (hpos == 10'd0)   black_acc <= 29'sd0;
-	else if (in_clamp)   black_acc <= black_acc + {{5{comp[23]}}, comp};
-	if (clamp_fin)       black <= black_acc[27:CLAMP_SH];
+	if (hpos == 10'd0) black_acc <= 29'sd0;
+	else if (in_clamp) black_acc <= black_acc + {{5{comp[23]}}, comp};
+	if (clamp_fin)     black <= black_acc[27:CLAMP_SH];
 
 	if      (c_shf >  25'sd32767) c16 <=  16'sd32767;
 	else if (c_shf < -25'sd32768) c16 <= 16'sh8000;
 	else                          c16 <=  c_shf[15:0];
 end
 
-logic [HCNT_W-1:0] hcnt_d;
+logic [HCNT_W-1:0]  hcnt_d;
 logic signed [15:0] prev;
-logic [15:0] linebuf_rd;   // port B registered read (replaces dpram ram_rd)
+logic [15:0]        linebuf_rd;
 
-wire  [HCNT_W:0]   comb_ahead = {1'b0, hcnt} + 1'b1;
-wire  [HCNT_W-1:0] comb_rd = (comb_ahead >= {1'b0, line_len}) ?
+wire [HCNT_W:0]   comb_ahead = {1'b0, hcnt} + 1'b1;
+wire [HCNT_W-1:0] comb_rd = (comb_ahead >= {1'b0, line_len}) ?
 	comb_ahead[HCNT_W-1:0] - line_len : comb_ahead[HCNT_W-1:0];
 
-// Line buffer (previous line) for the comb: inferred M10K (the project's
-// dpram has a different interface); A writes c16, B registered-reads at hcnt+1.
-logic [15:0] linebuf_mem [0:1023] /* synthesis ramstyle = "M10K" */;
+// Reset-free 1024x16 M10K prior-line store for 2-line vertical comb.
+(* ramstyle = "M10K" *) logic [15:0] linebuf_mem [0:1023];
 always_ff @(posedge clk) begin
-	if (ce) linebuf_mem[hcnt_d] <= $unsigned(c16);   // port A write (wren_a=ce)
-	linebuf_rd <= linebuf_mem[comb_rd];              // port B read (ungated, registered)
+	if (ce) linebuf_mem[hcnt_d] <= $unsigned(c16);
+	linebuf_rd <= linebuf_mem[comb_rd];
 end
 
 logic [1:0] lines_seen;
@@ -240,58 +186,83 @@ end else if (ce) begin
 	if (line_start && lines_seen != 2'd3) lines_seen <= lines_seen + 2'd1;
 end
 
+// Shared 16-deep circular pointer and post-reset valid counter for MLAB histories.
+logic [3:0] dly_wr_ptr;
+logic [3:0] dly_pend_addr;
+logic       dly_pend_we;
+logic [4:0] dly_valid;
 
-// ---------------------------------------------------- notch luma/chroma split
-//
-// 912-sample line = 228 subcarrier cycles: the subcarrier is LINE-STABLE
-// (in-phase lines), so the line buffer smooths chroma only, never luma.
-
+// Notch / comb luma-chroma separator (912-sample line = 228 fsc cycles).
 logic [HALFC-1:0][15:0] nd, ndc;
 logic signed [15:0] yc, cc, yc_d, y_lp;
-// Latency-matched raw luma for color_line=0 bypass: c16 -> yc is 1 reg, yc -> y_lp is 1 more.
-logic signed [15:0] c16_d1, c16_d2;
+logic [SPC-1:0][15:0] dbuf;
+logic [15:0] dacc;
+logic [4:0]  alpha;
 
-wire signed [15:0] c_del  = $signed(nd[HALFC-1]);
-wire signed [16:0] v_sum  = c16 + prev;
-/* verilator lint_off UNUSEDSIGNAL */
-wire signed [22:0] cs_blend = $signed(c16) * $signed({1'b0, 5'd16 - alpha})
-                            + $signed(v_sum[16:1]) * $signed({1'b0, alpha});
-/* verilator lint_on UNUSEDSIGNAL */
+wire signed [15:0] c_del = $signed(nd[HALFC-1]);
+logic signed [15:0] c16_d2;
+generate
+	if (HALFC >= 2) begin : gen_c16d2_nd
+		assign c16_d2 = $signed(nd[1]);
+	end else begin : gen_c16d2_reg
+		logic signed [15:0] c16_d1_r, c16_d2_r;
+		always_ff @(posedge clk) if (reset) begin
+			c16_d1_r <= 16'sd0;
+			c16_d2_r <= 16'sd0;
+		end else if (ce) begin
+			c16_d1_r <= c16;
+			c16_d2_r <= c16_d1_r;
+		end
+		assign c16_d2 = c16_d2_r;
+	end
+endgenerate
+wire signed [16:0] v_sum = c16 + prev;
+
+// Zero-DSP 4-bit shift-add blend for adaptive comb_mode == 2:
+//   c16*(16 - alpha) + v_avg*alpha = (c16 <<< 4) + (v_avg - c16)*alpha
+wire signed [16:0] cv_diff  = $signed(v_sum[16:1]) - c16;
+wire signed [22:0] cv_mul   = (alpha[0] ? {{6{cv_diff[16]}}, cv_diff}         : 23'sd0)
+                            + (alpha[1] ? {{5{cv_diff[16]}}, cv_diff, 1'b0}   : 23'sd0)
+                            + (alpha[2] ? {{4{cv_diff[16]}}, cv_diff, 2'b00}  : 23'sd0)
+                            + (alpha[3] ? {{3{cv_diff[16]}}, cv_diff, 3'b000} : 23'sd0);
+wire signed [22:0] cs_blend = alpha[4] ? {{3{v_sum[16]}}, v_sum[16:1], 4'b0000}
+                                       : ({{3{c16[15]}}, c16, 4'b0000} + cv_mul);
+
 wire signed [15:0] cs = (comb_mode == 2'd0 || !color_line) ? c16 :
                         (comb_mode == 2'd1)                ? v_sum[16:1] :
                                                              cs_blend[17:2];
 wire signed [15:0] cs_del = $signed(ndc[HALFC-1]);
-wire signed [16:0] n_sum  = c16 + c_del;                   // notch luma (always)
-wire signed [16:0] n_dif  = cs  - cs_del;                  // notch chroma
+wire signed [16:0] n_sum  = c16 + c_del;
+wire signed [16:0] n_dif  = cs  - cs_del;
 
-logic [SPC-1:0][15:0] dbuf;
-logic [15:0] dacc;
-logic [4:0] alpha;
 wire signed [16:0] v_err = v_sum[16:1] - n_sum[16:1];
-wire [15:0] v_abs = v_err[16] ? 16'(-v_err) : v_err[15:0];
-wire [15:0] d_old = dbuf[SPC-1];
+wire [15:0] v_abs  = v_err[16] ? 16'(-v_err) : v_err[15:0];
+wire [15:0] d_old  = dbuf[SPC-1];
 wire [15:0] dacc_n = dacc + v_abs - d_old;
-/* verilator lint_off UNUSEDSIGNAL */
-wire [31:0] dacc_d = dacc_n * BOX_RECIP[15:0];
-wire [15:0] d_mean = dacc_d[31:16];
-/* verilator lint_on UNUSEDSIGNAL */
+wire [15:0] d_mean;
+generate
+	if (SPC == 4) begin : gen_dmean_spc4
+		assign d_mean = {2'b00, dacc_n[15:2]};
+	end else begin : gen_dmean_gen
+		wire [31:0] dacc_d = dacc_n * BOX_RECIP[15:0];
+		assign d_mean = dacc_d[31:16];
+	end
+endgenerate
 wire [4:0] alpha_adapt = (d_mean[15:5] >= 11'd16) ? 5'd0 : 5'd16 - {1'b0, d_mean[8:5]};
 wire [4:0] alpha_n = (comb_mode == 2'd1) ? 5'd16 : (comb_mode == 2'd2) ? alpha_adapt : 5'd0;
 
 wire signed [16:0] y_sum = yc + yc_d;
 
 always_ff @(posedge clk) if (reset) begin
-	nd <= '0;
-	ndc <= '0;
-	dbuf <= '0;
-	dacc <= 16'd0;
+	nd    <= '0;
+	ndc   <= '0;
+	dbuf  <= '0;
+	dacc  <= 16'd0;
 	alpha <= 5'd0;
-	yc <= 16'sd0;
-	cc <= 16'sd0;
-	yc_d <= 16'sd0;
-	y_lp <= 16'sd0;
-	c16_d1 <= 16'sd0;
-	c16_d2 <= 16'sd0;
+	yc    <= 16'sd0;
+	cc    <= 16'sd0;
+	yc_d  <= 16'sd0;
+	y_lp  <= 16'sd0;
 end else if (ce) begin
 	nd    <= {nd[HALFC-2:0], c16};
 	ndc   <= {ndc[HALFC-2:0], cs};
@@ -301,31 +272,7 @@ end else if (ce) begin
 	yc    <= n_sum[16:1];
 	cc    <= n_dif[16:1];
 	yc_d  <= yc;
-	c16_d1 <= c16;
-	c16_d2 <= c16_d1;
-	// A B&W set has no chroma notch; the dots are the picture.
 	y_lp  <= color_line ? y_sum[16:1] : c16_d2;
-end
-
-logic [23:0] phase;
-logic [PHASE_REM_W-1:0] phase_rem;
-wire [PHASE_REM_W:0] phase_rem_next = {1'b0, phase_rem} + PHASE_FRAC[PHASE_REM_W:0];
-
-always_ff @(posedge clk) if (reset) begin
-	phase <= 24'd0;
-	phase_rem <= '0;
-end else if (line_start && (hpos == 10'd911)) begin
-	// F5 re-anchor: re-align hue at each LOCKED line start (hpos == 911 gate).
-	// It skips this cycle's advance, so it assigns the natural post-update value.
-	phase <= PHASE_SYNC_RISE + PHASE_INC[23:0];
-end else if (ce) begin
-	if (phase_rem_next >= SPC[PHASE_REM_W:0]) begin
-		phase <= phase + PHASE_INC[23:0] + 24'd1;
-		phase_rem <= PHASE_REM_W'(phase_rem_next - SPC[PHASE_REM_W:0]);
-	end else begin
-		phase <= phase + PHASE_INC[23:0];
-		phase_rem <= phase_rem_next[PHASE_REM_W-1:0];
-	end
 end
 
 function automatic signed [10:0] qsin(input [6:0] a);
@@ -407,174 +354,317 @@ function automatic signed [10:0] sine(input [7:0] p);
 	sine = p[7] ? -v : v;
 endfunction
 
-wire [7:0] ph = phase[23:16];
-
+// Subcarrier demodulator: at SPC=4 (0/90/180/270 deg), sine is {0, +511, 0, -511},
+// reducing both demodulator DSPs + sine ROMs to one exact (cc<<9) - cc subtractor.
 logic signed [17:0] i_dem, q_dem;
+generate
+	if (SPC == 4 && PHASE_SYNC_RISE == 24'h000000) begin : gen_demod_spc4
+		logic [1:0] ph_q;
+		always_ff @(posedge clk) if (reset) begin
+			ph_q <= 2'd0;
+		end else if (line_start && (hpos == 10'd911)) begin
+			ph_q <= 2'd1;
+		end else if (ce) begin
+			ph_q <= ph_q + 2'd1;
+		end
 
-/* verilator lint_off UNUSEDSIGNAL */
-wire signed [26:0] i_mul = cc * sine(ph);
-wire signed [26:0] q_mul = cc * sine(ph + 8'd64);
-/* verilator lint_on UNUSEDSIGNAL */
+		wire signed [26:0] cc_p511 = {{2{cc[15]}}, cc, 9'd0} - {{11{cc[15]}}, cc};
+		wire signed [26:0] cc_n511 = {{11{cc[15]}}, cc} - {{2{cc[15]}}, cc, 9'd0};
+		wire signed [17:0] i_raw_s  = (ph_q == 2'd1) ? cc_p511[26:9] :
+		                              (ph_q == 2'd3) ? cc_n511[26:9] : 18'sd0;
+		wire signed [17:0] q_raw_s  = (ph_q == 2'd0) ? cc_p511[26:9] :
+		                              (ph_q == 2'd2) ? cc_n511[26:9] : 18'sd0;
+		wire unused_dem = &{1'b0, cc_p511[8:0], cc_n511[8:0]};
 
-always_ff @(posedge clk) if (reset) begin
-	i_dem <= 18'sd0;
-	q_dem <= 18'sd0;
-end else if (ce) begin
-	i_dem <= i_mul[26:9];                   // undo the table's 511 scale
-	q_dem <= Q_NEG ? -q_mul[26:9] : q_mul[26:9];
-end
+		always_ff @(posedge clk) if (reset) begin
+			i_dem <= 18'sd0;
+			q_dem <= 18'sd0;
+		end else if (ce) begin
+			i_dem <= i_raw_s;
+			q_dem <= Q_NEG ? -q_raw_s : q_raw_s;
+		end
+	end else begin : gen_demod_gen
+		logic [23:0] phase;
+		logic [PHASE_REM_W-1:0] phase_rem;
+		wire [PHASE_REM_W:0] phase_rem_next = {1'b0, phase_rem} + PHASE_FRAC[PHASE_REM_W:0];
 
-logic [SPC-1:0][17:0] ibuf, qbuf;
+		always_ff @(posedge clk) if (reset) begin
+			phase <= 24'd0;
+			phase_rem <= '0;
+		end else if (line_start && (hpos == 10'd911)) begin
+			phase <= PHASE_SYNC_RISE + PHASE_INC[23:0];
+		end else if (ce) begin
+			if (phase_rem_next >= SPC[PHASE_REM_W:0]) begin
+				phase <= phase + PHASE_INC[23:0] + 24'd1;
+				phase_rem <= PHASE_REM_W'(phase_rem_next - SPC[PHASE_REM_W:0]);
+			end else begin
+				phase <= phase + PHASE_INC[23:0];
+				phase_rem <= phase_rem_next[PHASE_REM_W-1:0];
+			end
+		end
+
+		wire [7:0] ph = phase[23:16];
+		wire signed [26:0] i_mul = cc * sine(ph);
+		wire signed [26:0] q_mul = cc * sine(ph + 8'd64);
+		wire unused_dem = &{1'b0, phase[15:0], i_mul[8:0], q_mul[8:0]};
+
+		always_ff @(posedge clk) if (reset) begin
+			i_dem <= 18'sd0;
+			q_dem <= 18'sd0;
+		end else if (ce) begin
+			i_dem <= i_mul[26:9];
+			q_dem <= Q_NEG ? -q_mul[26:9] : q_mul[26:9];
+		end
+	end
+endgenerate
+
+// Reset-free 16x36 MLAB circular history for demodulated I/Q boxcar delay (SPC <= 16).
+(* ramstyle = "MLAB, no_rw_check" *) logic [35:0] iq_dem_mem [0:15];
+logic [35:0]        iq_dem_pend;
 logic signed [21:0] iacc, qacc;
 logic signed [17:0] ibox, qbox;
 
-wire signed [17:0] i_old = $signed(ibuf[SPC-1]);
-wire signed [17:0] q_old = $signed(qbuf[SPC-1]);
+wire [3:0]  iq_dem_rd_addr = dly_wr_ptr - 4'(SPC);
+wire [35:0] iq_dem_raw     = (dly_pend_we && (iq_dem_rd_addr == dly_pend_addr))
+                           ? iq_dem_pend
+                           : iq_dem_mem[iq_dem_rd_addr];
+wire [35:0] iq_dem_old     = (dly_valid > 5'(SPC - 1)) ? iq_dem_raw : 36'd0;
+wire signed [17:0] i_old   = $signed(iq_dem_old[17:0]);
+wire signed [17:0] q_old   = $signed(iq_dem_old[35:18]);
+
 wire signed [21:0] iacc_n = iacc + {{4{i_dem[17]}}, i_dem} - {{4{i_old[17]}}, i_old};
 wire signed [21:0] qacc_n = qacc + {{4{q_dem[17]}}, q_dem} - {{4{q_old[17]}}, q_old};
-/* verilator lint_off UNUSEDSIGNAL */
-wire signed [38:0] iacc_d = iacc_n * $signed({1'b0, BOX_RECIP[16:0]});
-wire signed [38:0] qacc_d = qacc_n * $signed({1'b0, BOX_RECIP[16:0]});
-/* verilator lint_on UNUSEDSIGNAL */
+wire signed [17:0] ibox_n, qbox_n;
+generate
+	if (SPC == 4) begin : gen_box_spc4
+		assign ibox_n = iacc_n[19:2];
+		assign qbox_n = qacc_n[19:2];
+	end else begin : gen_box_gen
+		wire signed [38:0] iacc_d = iacc_n * $signed({1'b0, BOX_RECIP[16:0]});
+		wire signed [38:0] qacc_d = qacc_n * $signed({1'b0, BOX_RECIP[16:0]});
+		assign ibox_n = iacc_d[33:16];
+		assign qbox_n = qacc_d[33:16];
+	end
+endgenerate
 
 always_ff @(posedge clk) if (reset) begin
-	ibuf <= '0;
-	qbuf <= '0;
 	iacc <= 22'sd0;
 	qacc <= 22'sd0;
 	ibox <= 18'sd0;
 	qbox <= 18'sd0;
 end else if (ce) begin
-	ibuf <= {ibuf[SPC-2:0], i_dem};
-	qbuf <= {qbuf[SPC-2:0], q_dem};
 	iacc <= iacc_n;
 	qacc <= qacc_n;
-	ibox <= iacc_d[33:16];
-	qbox <= qacc_d[33:16];
+	ibox <= ibox_n;
+	qbox <= qbox_n;
 end
 
+// Once-per-scanline burst/hue/AGC/saturation engine time-multiplexed onto 1 single 18x18 DSP
+// and 1 shared sine() lookup during horizontal blanking (hpos 106..140).
 logic signed [22:0] ib_acc, qb_acc;
 logic signed [15:0] ib, qb;
 logic signed [15:0] ibh, qbh;
 logic signed [17:0] cg, sg;
+logic signed [17:0] cg_raw_r, sg_raw_r;
+logic signed [17:0] cg_pend, sg_pend;
+logic signed [26:0] rot_acc;
+logic        [31:0] mag_acc;
 
-wire [7:0] hue_ph = BURST_CONV - hue;   // positive hue turns the picture counter-clockwise
-wire signed [10:0] hue_c = sine(hue_ph + 8'd64);
-wire signed [10:0] hue_s = sine(hue_ph);
-/* verilator lint_off UNUSEDSIGNAL */
-wire signed [26:0] rot_i = ib * hue_c - qb * hue_s;
-wire signed [26:0] rot_q = ib * hue_s + qb * hue_c;
-/* verilator lint_on UNUSEDSIGNAL */
-
-wire signed [31:0] ibh_x = {{16{ibh[15]}}, ibh};
-wire signed [31:0] qbh_x = {{16{qbh[15]}}, qbh};
-wire        [31:0] mag2  = $unsigned(ibh_x * ibh_x) + $unsigned(qbh_x * qbh_x);
-
-logic [31:0] div_rem;
-/* verilator lint_off UNUSEDSIGNAL */
-logic [31:0] div_num, div_quo, div_den;
-/* verilator lint_on UNUSEDSIGNAL */
-logic  [5:0] div_cnt;
-logic        div_go, div_start;
-
-wire [32:0] rem_sh = {div_rem, div_num[31]};
-wire        rem_ge = (rem_sh >= {1'b0, div_den});
-/* verilator lint_off UNUSEDSIGNAL */
-wire [32:0] rem_nx = rem_ge ? (rem_sh - {1'b0, div_den}) : rem_sh;
-/* verilator lint_on UNUSEDSIGNAL */
-
+logic [31:0] div_rem, div_num, div_den;
+logic [29:0] div_quo;
+logic  [4:0] div_cnt;
 logic [15:0] inv;
 logic        colour_ok;
+logic  [3:0] bst;
+logic  [3:0] commit_wait;
+logic        idle_sat_sel;
 
-/* verilator lint_off UNUSEDSIGNAL */
-wire signed [33:0] cg_mul = ibh * $signed({1'b0, inv});
-wire signed [33:0] sg_mul = qbh * $signed({1'b0, inv});
-wire signed [17:0] cg_raw =  cg_mul[BURST_SHIFT+17:BURST_SHIFT];
+wire [7:0]         hue_ph  = BURST_CONV - hue;
+wire [7:0]         hue_ang = (bst == 4'd1 || bst == 4'd4) ? (hue_ph + 8'd64) : hue_ph;
+wire signed [10:0] hue_trig = sine(hue_ang);
 
-wire signed [17:0] sg_raw =  sg_mul[BURST_SHIFT+17:BURST_SHIFT];
-wire signed [25:0] cg_sat = cg_raw * $signed({1'b0, sat});
-wire signed [25:0] sg_sat = sg_raw * $signed({1'b0, sat});
-/* verilator lint_on UNUSEDSIGNAL */
+logic signed [17:0] bm_a, bm_b;
+always_comb begin
+	case (bst)
+		4'd1:    begin bm_a = {{2{ib[15]}}, ib};   bm_b = {{7{hue_trig[10]}}, hue_trig}; end
+		4'd2:    begin bm_a = {{2{qb[15]}}, qb};   bm_b = {{7{hue_trig[10]}}, hue_trig}; end
+		4'd3:    begin bm_a = {{2{ib[15]}}, ib};   bm_b = {{7{hue_trig[10]}}, hue_trig}; end
+		4'd4:    begin bm_a = {{2{qb[15]}}, qb};   bm_b = {{7{hue_trig[10]}}, hue_trig}; end
+		4'd5:    begin bm_a = {{2{ibh[15]}}, ibh}; bm_b = $signed({2'b00, inv});         end
+		4'd6:    begin bm_a = {{2{qbh[15]}}, qbh}; bm_b = $signed({2'b00, inv});         end
+		4'd7:    begin bm_a = cg_raw_r;            bm_b = $signed({10'd0, sat});         end
+		4'd8:    begin bm_a = sg_raw_r;            bm_b = $signed({10'd0, sat});         end
+		4'd9:    begin bm_a = {{2{ibh[15]}}, ibh}; bm_b = {{2{ibh[15]}}, ibh};           end
+		4'd10:   begin bm_a = {{2{qbh[15]}}, qbh}; bm_b = {{2{qbh[15]}}, qbh};           end
+		4'd12:   begin bm_a = {{2{ibh[15]}}, ibh}; bm_b = $signed({2'b00, inv});         end
+		4'd13:   begin bm_a = {{2{qbh[15]}}, qbh}; bm_b = $signed({2'b00, inv});         end
+		4'd14:   begin bm_a = cg_raw_r;            bm_b = $signed({10'd0, sat});         end
+		4'd15:   begin bm_a = sg_raw_r;            bm_b = $signed({10'd0, sat});         end
+		default: begin
+			bm_a = idle_sat_sel ? sg_raw_r : cg_raw_r;
+			bm_b = $signed({10'd0, sat});
+		end
+	endcase
+end
+
+wire signed [35:0] bm_p   = bm_a * bm_b;
+wire signed [26:0] rot_i_w = rot_acc - bm_p[26:0];
+wire signed [26:0] rot_q_w = rot_acc + bm_p[26:0];
+
+// 2-bit-per-cycle restoring divider (completes 32-bit unsigned divide in 16 cycles).
+wire [32:0] rem_sh0 = {div_rem, div_num[31]};
+wire        rem_ge0 = (rem_sh0 >= {1'b0, div_den});
+wire [32:0] rem_nx0 = rem_ge0 ? (rem_sh0 - {1'b0, div_den}) : rem_sh0;
+
+wire [32:0] rem_sh1 = {rem_nx0[31:0], div_num[30]};
+wire        rem_ge1 = (rem_sh1 >= {1'b0, div_den});
+wire [32:0] rem_nx1 = rem_ge1 ? (rem_sh1 - {1'b0, div_den}) : rem_sh1;
 
 always_ff @(posedge clk) if (reset) begin
-	ib_acc <= 23'sd0;
-	qb_acc <= 23'sd0;
-	ib <= 16'sd0;
-	qb <= 16'sd0;
-	ibh <= 16'sd0;
-	qbh <= 16'sd0;
-	cg <= 18'sd0;
-	sg <= 18'sd0;
-	div_rem <= 32'd0;
-	div_num <= 32'd0;
-	div_quo <= 32'd0;
-	div_den <= 32'd1;
-	div_cnt <= 6'd0;
-	div_go <= 1'b0;
-	div_start <= 1'b0;
-	inv <= 16'd0;
-	colour_ok <= 1'b0;
+	ib_acc       <= 23'sd0;
+	qb_acc       <= 23'sd0;
+	ib           <= 16'sd0;
+	qb           <= 16'sd0;
+	ibh          <= 16'sd0;
+	qbh          <= 16'sd0;
+	cg           <= 18'sd0;
+	sg           <= 18'sd0;
+	cg_raw_r     <= 18'sd0;
+	sg_raw_r     <= 18'sd0;
+	cg_pend      <= 18'sd0;
+	sg_pend      <= 18'sd0;
+	rot_acc      <= 27'sd0;
+	mag_acc      <= 32'd0;
+	div_rem      <= 32'd0;
+	div_num      <= 32'd0;
+	div_quo      <= 30'd0;
+	div_den      <= 32'd1;
+	div_cnt      <= 5'd0;
+	inv          <= 16'd0;
+	colour_ok    <= 1'b0;
+	bst          <= 4'd0;
+	commit_wait  <= 4'd0;
+	idle_sat_sel <= 1'b0;
 end else if (ce) begin
 	if (hpos == 10'd0) begin
 		ib_acc <= 23'sd0;
 		qb_acc <= 23'sd0;
-	end
-	else if (in_burst) begin
+	end else if (in_burst) begin
 		ib_acc <= ib_acc + {{5{ibox[17]}}, ibox};
 		qb_acc <= qb_acc + {{5{qbox[17]}}, qbox};
 	end
 
 	if (burst_fin) begin
-		ib  <= sat16(ib_acc[22:BURST_SH]);
-		qb  <= sat16(qb_acc[22:BURST_SH]);
-	end
-
-	if (burst_fin) div_go <= 1'b1;
-	else           div_go <= 1'b0;
-	div_start <= div_go;
-
-	if (div_go) begin
-		ibh     <= rot_i[24:9];
-		qbh     <= rot_q[24:9];
-	end
-
-	if (div_start) begin
-		div_cnt <= 6'd32;
-		div_rem <= 32'd0;
-		div_quo <= 32'd0;
-		div_num <= DIV_NUM;
-		div_den <= mag2;
-	end
-	else if (|div_cnt) begin
-		div_cnt <= div_cnt - 6'd1;
-		div_num <= {div_num[30:0], 1'b0};
-		div_quo <= {div_quo[30:0], rem_ge};
-		div_rem <= rem_nx[31:0];
-
-		if (div_cnt == 6'd1) begin
-			colour_ok <= (div_den >= MIN_MAG2);
-			inv       <= |div_quo[30:15] ? 16'hFFFF : {div_quo[14:0], rem_ge};
+		ib          <= sat16(ib_acc[22:BURST_SH]);
+		qb          <= sat16(qb_acc[22:BURST_SH]);
+		commit_wait <= 4'd0;
+		bst         <= 4'd1;
+	end else if (|commit_wait) begin
+		if (commit_wait == 4'd1) begin
+			cg           <= cg_pend;
+			sg           <= sg_pend;
+			idle_sat_sel <= 1'b0;
+			commit_wait  <= 4'd0;
+		end else begin
+			commit_wait <= commit_wait - 4'd1;
 		end
+	end else begin
+		case (bst)
+			4'd0: begin
+				idle_sat_sel <= ~idle_sat_sel;
+				if (!idle_sat_sel)
+					cg <= colour_ok ? bm_p[24:7] : 18'sd0;
+				else
+					sg <= colour_ok ? bm_p[24:7] : 18'sd0;
+			end
+			4'd1: begin
+				rot_acc <= bm_p[26:0];
+				bst     <= 4'd2;
+			end
+			4'd2: begin
+				ibh <= rot_i_w[24:9];
+				bst <= 4'd3;
+			end
+			4'd3: begin
+				rot_acc <= bm_p[26:0];
+				bst     <= 4'd4;
+			end
+			4'd4: begin
+				qbh <= rot_q_w[24:9];
+				bst <= 4'd5;
+			end
+			4'd5: begin
+				cg_raw_r <= bm_p[BURST_SHIFT+17:BURST_SHIFT];
+				bst      <= 4'd6;
+			end
+			4'd6: begin
+				sg_raw_r <= bm_p[BURST_SHIFT+17:BURST_SHIFT];
+				bst      <= 4'd7;
+			end
+			4'd7: begin
+				cg  <= colour_ok ? bm_p[24:7] : 18'sd0;
+				bst <= 4'd8;
+			end
+			4'd8: begin
+				sg  <= colour_ok ? bm_p[24:7] : 18'sd0;
+				bst <= 4'd9;
+			end
+			4'd9: begin
+				mag_acc <= $unsigned(bm_p[31:0]);
+				bst     <= 4'd10;
+			end
+			4'd10: begin
+				div_cnt <= 5'd16;
+				div_rem <= 32'd0;
+				div_quo <= 30'd0;
+				div_num <= DIV_NUM;
+				div_den <= mag_acc + $unsigned(bm_p[31:0]);
+				bst     <= 4'd11;
+			end
+			4'd11: begin
+				div_cnt <= div_cnt - 5'd1;
+				div_num <= {div_num[29:0], 2'b00};
+				div_quo <= {div_quo[27:0], rem_ge0, rem_ge1};
+				div_rem <= rem_nx1[31:0];
+				if (div_cnt == 5'd1) begin
+					colour_ok <= (div_den >= MIN_MAG2);
+					inv       <= (|div_quo[29:14]) ? 16'hFFFF : {div_quo[13:0], rem_ge0, rem_ge1};
+					bst       <= 4'd12;
+				end
+			end
+			4'd12: begin
+				cg_raw_r <= bm_p[BURST_SHIFT+17:BURST_SHIFT];
+				bst      <= 4'd13;
+			end
+			4'd13: begin
+				sg_raw_r <= bm_p[BURST_SHIFT+17:BURST_SHIFT];
+				bst      <= 4'd14;
+			end
+			4'd14: begin
+				cg_pend <= colour_ok ? bm_p[24:7] : 18'sd0;
+				bst     <= 4'd15;
+			end
+			4'd15: begin
+				sg_pend     <= colour_ok ? bm_p[24:7] : 18'sd0;
+				commit_wait <= 4'd5;
+				bst         <= 4'd0;
+			end
+		endcase
 	end
-
-	cg <= colour_ok ? cg_sat[24:7] : 18'sd0;
-	sg <= colour_ok ? sg_sat[24:7] : 18'sd0;
 end
 
 logic signed [17:0] i_cor, q_cor, i_sm, q_sm;
 
-/* verilator lint_off UNUSEDSIGNAL */
 wire signed [36:0] icor_m = ibox * cg + qbox * sg;
 wire signed [36:0] qcor_m = qbox * cg - ibox * sg;
-/* verilator lint_on UNUSEDSIGNAL */
 wire signed [17:0] i_err  = i_cor - i_sm;
 wire signed [17:0] q_err  = q_cor - q_sm;
 
 always_ff @(posedge clk) if (reset) begin
 	i_cor <= 18'sd0;
 	q_cor <= 18'sd0;
-	i_sm <= 18'sd0;
-	q_sm <= 18'sd0;
+	i_sm  <= 18'sd0;
+	q_sm  <= 18'sd0;
 end else if (ce) begin
 	i_cor <= icor_m[29:12];
 	q_cor <= qcor_m[29:12];
@@ -589,9 +679,8 @@ generate
 		logic signed [20:0] lacc;
 		wire signed [15:0] l_old = $signed(lbuf[LUMA_LP-1]);
 		wire signed [20:0] lacc_n = lacc + {{5{y_lp[15]}}, y_lp} - {{5{l_old[15]}}, l_old};
-		/* verilator lint_off UNUSEDSIGNAL */
 		wire signed [37:0] lacc_d = lacc_n * $signed({1'b0, LP_RECIP[16:0]});
-		/* verilator lint_on UNUSEDSIGNAL */
+		wire unused_lp = &{1'b0, lacc_d[37:32], lacc_d[15:0]};
 		always_ff @(posedge clk) if (reset) begin
 			lbuf <= '0;
 			lacc <= 21'sd0;
@@ -606,65 +695,119 @@ generate
 	end
 endgenerate
 
-logic [2*PK_SPAN-1:0][15:0] pkbuf;
+// Reset-free 16x16 MLAB circular buffer for 3 MHz aperture peaking taps (PK_SPAN & 2*PK_SPAN).
+(* ramstyle = "MLAB, no_rw_check" *) logic [15:0] pk_mem [0:15];
+logic [15:0]        pk_pend;
 logic signed [15:0] y_pk;
-wire signed [15:0] pk_mid = $signed(pkbuf[PK_SPAN-1]);
-wire signed [15:0] pk_old = $signed(pkbuf[2*PK_SPAN-1]);
+
+wire [3:0]  pk_mid_addr = dly_wr_ptr - 4'(PK_SPAN);
+wire [3:0]  pk_old_addr = dly_wr_ptr - 4'(2 * PK_SPAN);
+wire [15:0] pk_mid_raw  = (dly_pend_we && (pk_mid_addr == dly_pend_addr)) ? pk_pend : pk_mem[pk_mid_addr];
+wire [15:0] pk_old_raw  = (dly_pend_we && (pk_old_addr == dly_pend_addr)) ? pk_pend : pk_mem[pk_old_addr];
+wire signed [15:0] pk_mid = (dly_valid > 5'(PK_SPAN - 1))     ? $signed(pk_mid_raw) : 16'sd0;
+wire signed [15:0] pk_old = (dly_valid > 5'(2 * PK_SPAN - 1)) ? $signed(pk_old_raw) : 16'sd0;
+
 wire signed [17:0] pk_diff = {pk_mid[15], pk_mid, 1'b0} - {{2{y_bw[15]}}, y_bw} - {{2{pk_old[15]}}, pk_old};
-/* verilator lint_off UNUSEDSIGNAL */
-wire signed [22:0] pk_mul = pk_diff * $signed({1'b0, sharpness});
-wire signed [18:0] pk_sum = {{3{pk_mid[15]}}, pk_mid} + {{1{pk_mul[22]}}, pk_mul[22:5]};
-/* verilator lint_on UNUSEDSIGNAL */
+// Zero-DSP 4-bit shift-add for aperture sharpness peaking (0..15).
+wire signed [22:0] pk_mul  = (sharpness[0] ? {{5{pk_diff[17]}}, pk_diff}         : 23'sd0)
+                           + (sharpness[1] ? {{4{pk_diff[17]}}, pk_diff, 1'b0}   : 23'sd0)
+                           + (sharpness[2] ? {{3{pk_diff[17]}}, pk_diff, 2'b00}  : 23'sd0)
+                           + (sharpness[3] ? {{2{pk_diff[17]}}, pk_diff, 3'b000} : 23'sd0);
+wire signed [18:0] pk_sum  = {{3{pk_mid[15]}}, pk_mid} + {pk_mul[22], pk_mul[22:5]};
 
 always_ff @(posedge clk) if (reset) begin
-	pkbuf <= '0;
 	y_pk <= 16'sd0;
 end else if (ce) begin
-	pkbuf <= {pkbuf[2*PK_SPAN-2:0], y_bw};
 	if      (pk_sum >  19'sd32767) y_pk <=  16'sd32767;
 	else if (pk_sum < -19'sd32768) y_pk <= 16'sh8000;
 	else                           y_pk <=  pk_sum[15:0];
 end
 
-// Luma delay line matched to the chroma trail's mean delay.
+// Reset-free 16x16 MLAB dynamic luma delay buffer matched to chroma_trail mean delay.
 wire [3:0] luma_delay = (chroma_trail == 4'd0) ? 4'd0 : (chroma_trail >= 4'd4) ? 4'd15 : 4'((1 << chroma_trail) - 1);
 
-logic [15:0][15:0] ybuf;
+(* ramstyle = "MLAB, no_rw_check" *) logic [15:0] ybuf_mem [0:15];
+logic [15:0]        ybuf_pend;
 logic signed [15:0] y_dly, y_pipe;
 
+wire [3:0]  ybuf_rd_addr = dly_wr_ptr - 4'd1 - luma_delay;
+wire [15:0] ybuf_raw     = (dly_pend_we && (ybuf_rd_addr == dly_pend_addr)) ? ybuf_pend : ybuf_mem[ybuf_rd_addr];
+wire [15:0] ybuf_tap     = (dly_valid > {1'b0, luma_delay}) ? ybuf_raw : 16'd0;
+
 always_ff @(posedge clk) if (reset) begin
-	ybuf <= '0;
-	y_dly <= 16'sd0;
+	y_dly  <= 16'sd0;
 	y_pipe <= 16'sd0;
 end else if (ce) begin
-	ybuf  <= {ybuf[14:0], y_pk};
-	y_dly <= $signed(ybuf[luma_delay]);
+	y_dly  <= $signed(ybuf_tap);
 	y_pipe <= y_dly;
 end
 
-// Chroma delayed to stay beside the band-limited luma.
+// Reset-free 16x36 MLAB chroma alignment delay buffer (ALIGN_DLY <= 16).
+(* ramstyle = "MLAB, no_rw_check" *) logic [35:0] iq_al_mem [0:15];
+logic [35:0]        iq_al_pend;
 logic signed [17:0] i_al, q_al;
 generate
 	if (ALIGN_DLY > 0) begin : chroma_wait
-		logic [ALIGN_DLY-1:0][17:0] ibuf_al, qbuf_al;
-		always_ff @(posedge clk) if (reset) begin
-			ibuf_al <= '0;
-			qbuf_al <= '0;
-		end else if (ce) begin
-			ibuf_al <= {ibuf_al[ALIGN_DLY-2:0], i_sm};
-			qbuf_al <= {qbuf_al[ALIGN_DLY-2:0], q_sm};
-		end
-		assign i_al = $signed(ibuf_al[ALIGN_DLY-1]);
-		assign q_al = $signed(qbuf_al[ALIGN_DLY-1]);
+		wire [3:0]  iq_al_rd_addr = dly_wr_ptr - 4'(ALIGN_DLY);
+		wire [35:0] iq_al_raw     = (dly_pend_we && (iq_al_rd_addr == dly_pend_addr))
+		                          ? iq_al_pend
+		                          : iq_al_mem[iq_al_rd_addr];
+		wire [35:0] iq_al_tap     = (dly_valid > 5'(ALIGN_DLY - 1)) ? iq_al_raw : 36'd0;
+		assign i_al = $signed(iq_al_tap[17:0]);
+		assign q_al = $signed(iq_al_tap[35:18]);
 	end else begin : chroma_direct
 		assign i_al = i_sm;
 		assign q_al = q_sm;
 	end
 endgenerate
 
-logic signed [17:0] y8, i8, q8;
+// Shared reset-free 1-cycle deferred MLAB writes for all circular tap buffers.
+integer mlab_init_i;
+initial begin
+	for (mlab_init_i = 0; mlab_init_i < 16; mlab_init_i = mlab_init_i + 1) begin
+		iq_dem_mem[mlab_init_i] = 36'd0;
+		pk_mem[mlab_init_i]     = 16'd0;
+		ybuf_mem[mlab_init_i]   = 16'd0;
+		iq_al_mem[mlab_init_i]  = 36'd0;
+	end
+end
 
-/* verilator lint_off UNUSEDSIGNAL */
+always_ff @(posedge clk) begin
+	if (dly_pend_we) begin
+		iq_dem_mem[dly_pend_addr] <= iq_dem_pend;
+		pk_mem[dly_pend_addr]     <= pk_pend;
+		ybuf_mem[dly_pend_addr]   <= ybuf_pend;
+		iq_al_mem[dly_pend_addr]  <= iq_al_pend;
+	end
+end
+
+always_ff @(posedge clk) begin
+	if (reset) begin
+		dly_wr_ptr    <= 4'd0;
+		dly_pend_addr <= 4'd0;
+		dly_pend_we   <= 1'b0;
+		dly_valid     <= 5'd0;
+		iq_dem_pend   <= 36'd0;
+		pk_pend       <= 16'd0;
+		ybuf_pend     <= 16'd0;
+		iq_al_pend    <= 36'd0;
+	end else begin
+		dly_pend_we <= 1'b0;
+		if (ce) begin
+			iq_dem_pend   <= {$unsigned(q_dem), $unsigned(i_dem)};
+			pk_pend       <= $unsigned(y_bw);
+			ybuf_pend     <= $unsigned(y_pk);
+			iq_al_pend    <= {$unsigned(q_sm), $unsigned(i_sm)};
+			dly_pend_addr <= dly_wr_ptr;
+			dly_pend_we   <= 1'b1;
+			dly_wr_ptr    <= dly_wr_ptr + 4'd1;
+			if (!dly_valid[4])
+				dly_valid <= dly_valid + 5'd1;
+		end
+	end
+end
+
+logic signed [17:0] y8, i8, q8;
 
 logic signed [15:0] y_min, y_min_frame, stretch;
 logic vb_q;
@@ -672,12 +815,11 @@ wire signed [15:0] stretch_amt = black_stretch == 2'd1 ? (y_min_frame >>> 2) :
                                  black_stretch == 2'd2 ? (y_min_frame >>> 1) :
                                  black_stretch == 2'd3 ? (y_min_frame - (y_min_frame >>> 2)) : 16'sd0;
 
-wire signed [16:0] y_sub = y_pipe + brightness - stretch;
-wire signed [18:0] lg    = $signed({3'b0, contrast});
-wire signed [35:0] y8_m  = y_sub * lg;
-wire signed [35:0] i8_m  = i_al  * $signed({1'b0, contrast});
-wire signed [35:0] q8_m  = q_al  * $signed({1'b0, contrast});
-/* verilator lint_on UNUSEDSIGNAL */
+wire signed [16:0] y_sub  = y_pipe + brightness - stretch;
+wire signed [16:0] c_gain = $signed({1'b0, contrast});
+wire signed [33:0] y8_m   = y_sub * c_gain;
+wire signed [34:0] i8_m   = i_al  * c_gain;
+wire signed [34:0] q8_m   = q_al  * c_gain;
 
 always_ff @(posedge clk) if (reset) begin
 	y8 <= 18'sd0;
@@ -685,29 +827,48 @@ always_ff @(posedge clk) if (reset) begin
 	q8 <= 18'sd0;
 end else if (ce) begin
 	y8 <= y8_m[33:16];
-	// I-mirror chirality fix (legacy parity): the burst lock lands the burst
-	// on +I; the Apple II needs I negated for the known-good hues.
 	i8 <= i_mirror ? -i8_m[33:16] : i8_m[33:16];
 	q8 <= q8_m[33:16];
 end
 
-wire signed [27:0] y_sh  = {{2{y8[17]}}, y8, 8'd0};
-wire signed [27:0] r_mix = y_sh + (i8 * MAT_RI + q8 * MAT_RQ);
-wire signed [27:0] g_mix = y_sh + (i8 * MAT_GI + q8 * MAT_GQ);
-wire signed [27:0] b_mix = y_sh + (i8 * MAT_BI + q8 * MAT_BQ);
+// SMPTE-170M YIQ-to-RGB conversion: zero-DSP exact CSD shift-add for standard NTSC matrix.
+wire signed [27:0] y_sh = {{2{y8[17]}}, y8, 8'd0};
+wire signed [27:0] r_mix, g_mix, b_mix;
+generate
+	if (MAT_RI == 18'sd245  && MAT_RQ == 18'sd159  &&
+	    MAT_GI == -18'sd70  && MAT_GQ == -18'sd166 &&
+	    MAT_BI == -18'sd283 && MAT_BQ == 18'sd436) begin : gen_yiq_csd
+		wire signed [27:0] i8_s    = {{10{i8[17]}}, i8};
+		wire signed [27:0] q8_s    = {{10{q8[17]}}, q8};
+		wire signed [27:0] i8_x5   = (i8_s <<< 2) + i8_s;
+		wire signed [27:0] q8_x160 = (q8_s <<< 7) + (q8_s <<< 5);
 
-/* verilator lint_off UNUSEDSIGNAL */
-function automatic [7:0] clamp8(input signed [27:0] v);
-	logic signed [19:0] s;
-	s = v[27:8];
+		// 245*I + 159*Q = (256 - 16 + 5)*I + (160 - 1)*Q
+		wire signed [27:0] r_iq = ((i8_s <<< 8) - (i8_s <<< 4) + i8_x5)
+		                        + (q8_x160 - q8_s);
+		// -70*I - 166*Q = (2 - 64 - 8)*I + (2 - 160 - 8)*Q
+		wire signed [27:0] g_iq = ((i8_s <<< 1) - (i8_s <<< 6) - (i8_s <<< 3))
+		                        + ((q8_s <<< 1) - q8_x160 - (q8_s <<< 3));
+		// -283*I + 436*Q = (5 - 256 - 32)*I + (512 - 64 - 16 + 4)*Q
+		wire signed [27:0] b_iq = (i8_x5 - (i8_s <<< 8) - (i8_s <<< 5))
+		                        + ((q8_s <<< 9) - (q8_s <<< 6) - (q8_s <<< 4) + (q8_s <<< 2));
+
+		assign r_mix = y_sh + r_iq;
+		assign g_mix = y_sh + g_iq;
+		assign b_mix = y_sh + b_iq;
+	end else begin : gen_yiq_mul
+		assign r_mix = y_sh + (i8 * MAT_RI + q8 * MAT_RQ);
+		assign g_mix = y_sh + (i8 * MAT_GI + q8 * MAT_GQ);
+		assign b_mix = y_sh + (i8 * MAT_BI + q8 * MAT_BQ);
+	end
+endgenerate
+
+function automatic [7:0] clamp8(input signed [19:0] s);
 	if      (s > 20'sd255) clamp8 = 8'd255;
 	else if (s < 20'sd0)   clamp8 = 8'd0;
 	else                   clamp8 = s[7:0];
 endfunction
-/* verilator lint_on UNUSEDSIGNAL */
 
-// Sync pipeline depth: 8 + ALIGN_DLY (11); with HSHIFT_COMP (video_pipeline) the total delay places the
-// composite content at the same in-window position as native. AGC taps below track LAT symbolically.
 localparam LAT = 8 + ALIGN_DLY;
 logic [LAT-1:0] hs_p, vs_p, hb_p, vb_p;
 
@@ -757,9 +918,9 @@ always_ff @(posedge clk) begin
 			hb_out <= hb_p[LAT-1];
 			vb_out <= vb_p[LAT-1];
 
-			r_out <= clamp8(r_mix);
-			g_out <= clamp8(g_mix);
-			b_out <= clamp8(b_mix);
+			r_out <= clamp8(r_mix[27:8]);
+			g_out <= clamp8(g_mix[27:8]);
+			b_out <= clamp8(b_mix[27:8]);
 		end
 	end
 end
@@ -779,5 +940,18 @@ end else begin
 		pix_out <= (pix_cnt & 8'(PIX_DIV - 1)) == 8'(PIX_DIV - 1);
 	end
 end
+
+wire unused_ok = &{1'b0, black_acc[28], black_acc[CLAMP_SH-1:0],
+                   v_sum[0], n_sum[0], n_dif[0], y_sum[0],
+                   cs_blend[22:18], cs_blend[1:0], d_mean[4:0],
+                   iacc_n[21:20], iacc_n[1:0], qacc_n[21:20], qacc_n[1:0],
+                   ib_acc[BURST_SH-1:0], qb_acc[BURST_SH-1:0],
+                   bm_p[35:32], bm_p[6:0],
+                   rot_i_w[26:25], rot_i_w[8:0], rot_q_w[26:25], rot_q_w[8:0],
+                   rem_nx0[32], rem_nx1[32],
+                   icor_m[36:30], icor_m[11:0], qcor_m[36:30], qcor_m[11:0],
+                   pk_mul[4:0],
+                   y8_m[15:0], i8_m[34], i8_m[15:0], q8_m[34], q8_m[15:0],
+                   r_mix[7:0], g_mix[7:0], b_mix[7:0]};
 
 endmodule
