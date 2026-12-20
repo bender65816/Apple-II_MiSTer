@@ -116,6 +116,20 @@ module phasor (
     wire               via2_ca1       = (eff_mode == MODE_MB) ? ssi1_ar_n : 1'b1;
     wire               ssi_direct_irq = (eff_mode == MODE_PHASOR) && ((~ssi1_ar_n) | (~ssi2_ar_n));
 
+    wire               ssi1_tract_rst;
+    wire               ssi1_tract_req;
+    wire [113:0]       ssi1_tract_req_bus;
+    wire               ssi1_tract_rec_we;
+    wire signed [23:0] ssi1_tract_m_output;
+
+    wire               ssi2_tract_rst;
+    wire               ssi2_tract_req;
+    wire [113:0]       ssi2_tract_req_bus;
+    wire               ssi2_tract_rec_we;
+    wire signed [23:0] ssi2_tract_m_output;
+
+    wire signed [23:0] ssi_tract_rec_val;
+
     ssi263_rom ssi_rom_inst (
         .clk    (clk),
         .addr_a (ssi1_rom_addr),
@@ -124,50 +138,77 @@ module phasor (
         .data_b (ssi2_rom_data)
     );
 
+    ssi263_tract ssi_tract_inst (
+        .clk              (clk),
+        .tract_rst_0      (ssi1_tract_rst),
+        .tract_req_0      (ssi1_tract_req),
+        .tract_req_bus_0  (ssi1_tract_req_bus),
+        .tract_rec_we_0   (ssi1_tract_rec_we),
+        .tract_m_output_0 (ssi1_tract_m_output),
+        .tract_rst_1      (ssi2_tract_rst),
+        .tract_req_1      (ssi2_tract_req),
+        .tract_req_bus_1  (ssi2_tract_req_bus),
+        .tract_rec_we_1   (ssi2_tract_rec_we),
+        .tract_m_output_1 (ssi2_tract_m_output),
+        .tract_rec_val    (ssi_tract_rec_val)
+    );
+
     ssi263 #(
         .SSI263_AP   (1'b1),
         .ENABLE_SC01 (1'b0)
     ) ssi263_1 (
-        .clk         (clk),
-        .reset       (reset),
-        .cold_reset  (cold_reset | ~card_en),
-        .ph0_en      (ph0_en),
-        .bus_ce      (bus_ce),
-        .wr_sel      (ssi1_wr_sel),
-        .reg_addr    (addr[2:0]),
-        .din         (din),
-        .sc01_wr_sel (1'b0),
-        .sc01_din    (8'h00),
-        .rom_addr    (ssi1_rom_addr),
-        .rom_data    (ssi1_rom_data),
-        .d7          (ssi1_d7),
-        .ar_n        (ssi1_ar_n),
-        .sc01_ar     (),
-        .native_used (ssi1_native_used),
-        .audio_out   (ssi1_audio)
+        .clk            (clk),
+        .reset          (reset),
+        .cold_reset     (cold_reset | ~card_en),
+        .ph0_en         (ph0_en),
+        .bus_ce         (bus_ce),
+        .wr_sel         (ssi1_wr_sel),
+        .reg_addr       (addr[2:0]),
+        .din            (din),
+        .sc01_wr_sel    (1'b0),
+        .sc01_din       (8'h00),
+        .rom_addr       (ssi1_rom_addr),
+        .rom_data       (ssi1_rom_data),
+        .d7             (ssi1_d7),
+        .ar_n           (ssi1_ar_n),
+        .sc01_ar        (),
+        .native_used    (ssi1_native_used),
+        .audio_out      (ssi1_audio),
+        .tract_rst      (ssi1_tract_rst),
+        .tract_req      (ssi1_tract_req),
+        .tract_req_bus  (ssi1_tract_req_bus),
+        .tract_rec_we   (ssi1_tract_rec_we),
+        .tract_rec_val  (ssi_tract_rec_val),
+        .tract_m_output (ssi1_tract_m_output)
     );
 
     ssi263 #(
         .SSI263_AP   (1'b1),
         .ENABLE_SC01 (1'b1)
     ) ssi263_2 (
-        .clk         (clk),
-        .reset       (reset),
-        .cold_reset  (cold_reset | ~card_en),
-        .ph0_en      (ph0_en),
-        .bus_ce      (bus_ce),
-        .wr_sel      (ssi2_wr_sel),
-        .reg_addr    (addr[2:0]),
-        .din         (din),
-        .sc01_wr_sel (sc01_wr_sel),
-        .sc01_din    (sc01_din),
-        .rom_addr    (ssi2_rom_addr),
-        .rom_data    (ssi2_rom_data),
-        .d7          (ssi2_d7),
-        .ar_n        (ssi2_ar_n),
-        .sc01_ar     (sc01_ar),
-        .native_used (ssi2_native_used),
-        .audio_out   (ssi2_audio)
+        .clk            (clk),
+        .reset          (reset),
+        .cold_reset     (cold_reset | ~card_en),
+        .ph0_en         (ph0_en),
+        .bus_ce         (bus_ce),
+        .wr_sel         (ssi2_wr_sel),
+        .reg_addr       (addr[2:0]),
+        .din            (din),
+        .sc01_wr_sel    (sc01_wr_sel),
+        .sc01_din       (sc01_din),
+        .rom_addr       (ssi2_rom_addr),
+        .rom_data       (ssi2_rom_data),
+        .d7             (ssi2_d7),
+        .ar_n           (ssi2_ar_n),
+        .sc01_ar        (sc01_ar),
+        .native_used    (ssi2_native_used),
+        .audio_out      (ssi2_audio),
+        .tract_rst      (ssi2_tract_rst),
+        .tract_req      (ssi2_tract_req),
+        .tract_req_bus  (ssi2_tract_req_bus),
+        .tract_rec_we   (ssi2_tract_rec_we),
+        .tract_rec_val  (ssi_tract_rec_val),
+        .tract_m_output (ssi2_tract_m_output)
     );
 
     // 2x Rockwell R6522 VIAs
