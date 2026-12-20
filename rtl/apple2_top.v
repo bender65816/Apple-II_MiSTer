@@ -333,8 +333,7 @@ module apple2_top (
     wire [7:0]    DISK_DO;
     wire [7:0]    HDD_DO;
     wire [7:0]    phasor_do;
-    wire [7:0]    MOUSE_4_DO;
-    wire [7:0]    MOUSE_5_DO;
+    wire [7:0]    MOUSE_DO;
     wire [7:0]    CLOCK_DO;
     wire [7:0]    SSC_DO;
     wire [7:0]    video_dl;
@@ -343,10 +342,8 @@ module apple2_top (
     wire          cpu_we;
     wire          phasor_irq;
     wire          phasor_oe;
-    wire          mouse_4_irq_n;
-    wire          mouse_5_irq_n;
-    wire          MOUSE_4_OE;
-    wire          MOUSE_5_OE;
+    wire          mouse_irq_n;
+    wire          MOUSE_OE;
     wire          CLOCK_OE;
     wire          ssc_irq_n;
 
@@ -504,8 +501,7 @@ module apple2_top (
     assign ram_di = (reset_cold == 1'b0) ? D : 8'b00000000;
 
     assign PD = (phasor_oe == 1'b1) ? phasor_do :
-                (MOUSE_4_OE == 1'b1) ? MOUSE_4_DO :
-                (MOUSE_5_OE == 1'b1) ? MOUSE_5_DO :
+                (MOUSE_OE == 1'b1) ? MOUSE_DO :
                 (CLOCK_OE == 1'b1) ? CLOCK_DO :
                 (IO_SELECT[7] == 1'b1 | DEVICE_SELECT[7] == 1'b1) ? HDD_DO :
                 (IO_SELECT[2] == 1'b1 | DEVICE_SELECT[2] == 1'b1 | SSC_ROM_EN == 1'b1) ? SSC_DO :
@@ -553,7 +549,7 @@ module apple2_top (
         .aux(ram_aux),
         .PD(PD),
         .CPU_WE(cpu_we),
-        .IRQ_n(~phasor_irq & ssc_irq_n & mouse_4_irq_n & mouse_5_irq_n),
+        .IRQ_n(~phasor_irq & ssc_irq_n & mouse_irq_n),
         .NMI_n(1'b1),
         .ram_we(we_ram),
         .VIDEO(VIDEO),
@@ -895,54 +891,45 @@ module apple2_top (
     );
 `endif
 
-`ifdef SIM_FAST
-    // SIM_FAST / DEBUG_NO_CARDS: no mouse in slot 4
-    assign MOUSE_4_DO    = 8'b0;
-    assign MOUSE_4_OE    = 1'b0;
-    assign mouse_4_irq_n = 1'b1;
-`else
-    applemouse mouse_4(
-        .CLK_14M(CLK_14M),
-        .CLK_2M(CLK_2M),
-        .PHASE_ZERO(PHASE_ZERO),
-        .IO_SELECT(IO_SELECT[4] & mouse_4_inslot),
-        .IO_STROBE(IO_STROBE),
-        .DEVICE_SELECT(DEVICE_SELECT[4] & mouse_4_inslot),
-        .RESET(reset),
-        .A(ADDR),
-        .RNW(~cpu_we),
-        .D_IN(D),
-        .D_OUT(MOUSE_4_DO),
-        .OE(MOUSE_4_OE),
-        .IRQ_N(mouse_4_irq_n),
-        .STROBE(mouse_strobe),
-        .X(mouse_x),
-        .Y(mouse_y),
-        .SCALE(2'b00),
-        .BUTTON(mouse_button)
-    );
-`endif
+    wire mouse_en    = mouse_4_inslot | mouse_5_inslot;
+    wire mouse_slot5 = ~mouse_4_inslot & mouse_5_inslot;
 
 `ifdef SIM_FAST
-    // SIM_FAST / DEBUG_NO_CARDS: no mouse in slot 5
-    assign MOUSE_5_DO    = 8'b0;
-    assign MOUSE_5_OE    = 1'b0;
-    assign mouse_5_irq_n = 1'b1;
+    wire _sim_fast_mouse_unused = &{1'b0, mouse_en, mouse_slot5};
+    assign MOUSE_DO    = 8'b0;
+    assign MOUSE_OE    = 1'b0;
+    assign mouse_irq_n = 1'b1;
 `else
-    applemouse mouse_5(
+    reg prev_mouse_en;
+    reg prev_mouse_slot5;
+    initial begin
+        prev_mouse_en    = 1'b0;
+        prev_mouse_slot5 = 1'b0;
+    end
+    always @(posedge CLK_14M) begin
+        prev_mouse_en    <= mouse_en;
+        prev_mouse_slot5 <= mouse_slot5;
+    end
+
+    wire mouse_cfg_rst = (mouse_en != prev_mouse_en) | (mouse_slot5 != prev_mouse_slot5);
+    wire mouse_io_sel  = mouse_en & (mouse_slot5 ? IO_SELECT[5]     : IO_SELECT[4])     & snd_bus_qual;
+    wire mouse_dev_sel = mouse_en & (mouse_slot5 ? DEVICE_SELECT[5] : DEVICE_SELECT[4]) & snd_bus_qual;
+
+    applemouse mouse_inst(
         .CLK_14M(CLK_14M),
         .CLK_2M(CLK_2M),
         .PHASE_ZERO(PHASE_ZERO),
-        .IO_SELECT(IO_SELECT[5] & mouse_5_inslot),
+        .BUS_CE(snd_bus_ce),
+        .IO_SELECT(mouse_io_sel),
         .IO_STROBE(IO_STROBE),
-        .DEVICE_SELECT(DEVICE_SELECT[5] & mouse_5_inslot),
-        .RESET(reset),
+        .DEVICE_SELECT(mouse_dev_sel),
+        .RESET(reset | ~mouse_en | mouse_cfg_rst),
         .A(ADDR),
         .RNW(~cpu_we),
         .D_IN(D),
-        .D_OUT(MOUSE_5_DO),
-        .OE(MOUSE_5_OE),
-        .IRQ_N(mouse_5_irq_n),
+        .D_OUT(MOUSE_DO),
+        .OE(MOUSE_OE),
+        .IRQ_N(mouse_irq_n),
         .STROBE(mouse_strobe),
         .X(mouse_x),
         .Y(mouse_y),

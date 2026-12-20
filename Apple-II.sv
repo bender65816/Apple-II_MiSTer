@@ -219,9 +219,11 @@ wire [1:0] sndcard_mode = !snd_present            ? 2'd0 :
                           (status[69:68] == 2'd2) ? 2'd3 : 2'd1;
 wire [1:0] sndcard_vol  = status[87:86];
 
-wire mouse_4_inslot    = (slot4_sel == 2'b01);
+wire s4_is_mouse       = (slot4_sel == 2'b01);
+wire s5_is_mouse       = (slot5_sel == 2'b00);
+wire mouse_4_inslot    = s4_is_mouse;
 wire softcard_4_inslot = (slot4_sel == 2'b10);
-wire mouse_5_inslot    = (slot5_sel == 2'b00);
+wire mouse_5_inslot    = ~s4_is_mouse & s5_is_mouse;
 wire saturn_5_inslot   = (slot5_sel == 2'b10);
 
 reg       prev_osd;
@@ -245,9 +247,11 @@ always @(posedge clk_sys) begin
 	prev_s5   <= slot5_sel;
 
 	if (OSD_STATUS && prev_osd) begin
-		if ((prev_s5 != 2'b01) && (slot5_sel == 2'b01) && (slot4_sel == 2'b00))
+		if (((prev_s5 != 2'b01) && (slot5_sel == 2'b01) && (slot4_sel == 2'b00)) ||
+		    ((prev_s5 != 2'b00) && (slot5_sel == 2'b00) && (slot4_sel == 2'b01)))
 			vacate_s4 <= 1'b1;
-		else if ((prev_s4 != 2'b00) && (slot4_sel == 2'b00) && (slot5_sel == 2'b01))
+		else if (((prev_s4 != 2'b00) && (slot4_sel == 2'b00) && (slot5_sel == 2'b01)) ||
+		         ((prev_s4 != 2'b01) && (slot4_sel == 2'b01) && (slot5_sel == 2'b00)))
 			vacate_s5 <= 1'b1;
 	end
 end
@@ -361,8 +365,8 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3)) hps_io
 		status[39:35],
 		status[34:33],                                             // P3o12 Disk drive sound: HPS-held value (0 = Off on fresh boot)
 		status[32],                                                // P2o0 NTSC Vert. Comb Filter (permanent) state 0 = On (old handling, common to both modes)
-		vacate_s5 ? 2'b11 : status[31:30],                         // P3OUV Slot 5 (auto-vacated to Empty when Sound Card moves to Slot 4)
-		vacate_s4 ? 2'b11 : status[29:28],                         // P3OST Slot 4 (auto-vacated to Empty when Sound Card moves to Slot 5)
+		vacate_s5 ? 2'b11 : status[31:30],                         // P3OUV Slot 5 (auto-vacated to Empty when Sound Card or Mouse moves to Slot 4)
+		vacate_s4 ? 2'b11 : status[29:28],                         // P3OST Slot 4 (auto-vacated to Empty when Sound Card or Mouse moves to Slot 5)
 		status[27:26],                                             // OQR Write Protect (drive 1 = bit 26, drive 2 = bit 27)
 		status[25:24],status[23:21],                               // bits 24-25 freed by Video Mode consolidation (passthrough)
 		video_toggle?screen_mode_req:status[20:19],status[18:0]}),
