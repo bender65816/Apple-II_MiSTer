@@ -270,6 +270,8 @@ module apple2_top (
     // WOZ drive sound taps: one-cycle pulses from the flux drives
     // (same 14 MHz domain, no CDC); motor taps mirror the nib-era
     // D*_MOTOR_ON semantics the sound engine was tuned with.
+    wire w_d1_step, w_d2_step, w_d1_trk0, w_d2_trk0, w_d1_io, w_d2_io;
+    wire w_d1_motor, w_d2_motor;
     assign D1_MOTOR_ON        = w_d1_motor;
     assign D2_MOTOR_ON        = w_d2_motor;
     assign D1_IO_ACTIVE       = w_d1_io;
@@ -423,6 +425,7 @@ module apple2_top (
                             - ({12'b0, spk_sum_now, 4'b0})
                             - ({14'b0, spk_sum_now, 2'b0});
     wire [9:0]  spk_div     = spk_scaled[24:15];
+    wire        _spk_unused = &{1'b0, spk_scaled[14:0]};
 
     reg           joyx;
     reg           joyy;
@@ -722,8 +725,6 @@ module apple2_top (
 
     // WOZ Disk II slot controller (rtl/woz/disk_ii_woz.sv)
     wire disk_ce = machine_ce & ~cpu_stall;
-    wire w_d1_step, w_d2_step, w_d1_trk0, w_d2_trk0, w_d1_io, w_d2_io;
-    wire w_d1_motor, w_d2_motor;
     disk_ii_woz disk(
         .CLK_14M(CLK_14M),
         .DISK_CE(disk_ce),
