@@ -16,6 +16,7 @@ module applemouse(
     CLK_14M,
     CLK_2M,
     PHASE_ZERO,
+    BUS_CE,
     IO_SELECT,      // e.g., C700 - C7FF ROM
     IO_STROBE,      // e.g., C800 - CFFF I/O locations
     DEVICE_SELECT,
@@ -37,6 +38,7 @@ module applemouse(
     input         CLK_14M;
     input         CLK_2M;
     input         PHASE_ZERO;
+    input         BUS_CE;
     input         IO_SELECT;
     input         IO_STROBE;
     input         DEVICE_SELECT;
@@ -182,9 +184,11 @@ module applemouse(
     assign OE = IO_SELECT | DEVICE_SELECT;
     assign IRQ_N = mcu_pb_out[6];
 
+    /* verilator lint_off PINCONNECTEMPTY */
     pia6821 pia(
         .clk(CLK_14M),
         .rst(RESET),
+        .bus_ce(BUS_CE),
         .cs(DEVICE_SELECT),
         .rw(RNW),
         .addr(A[1:0]),
@@ -207,6 +211,7 @@ module applemouse(
         .cb2_o(),
         .cb2_oe()
     );
+    /* verilator lint_on PINCONNECTEMPTY */
 
     always @(posedge CLK_14M)
     begin
@@ -217,6 +222,7 @@ module applemouse(
             clk_2en <= CLK_2M && !clk_2m_d;
     end
 
+    /* verilator lint_off PINCONNECTEMPTY */
     jtframe_6805mcu mcu(
         .rst(RESET),
         .clk(CLK_14M),
@@ -239,6 +245,9 @@ module applemouse(
         .rom_data(mcu_rom_dout),
         .rom_cs()
     );
+    /* verilator lint_on PINCONNECTEMPTY */
+
+    wire _unused_ok = &{1'b0, PHASE_ZERO, IO_STROBE, A[15:8], pia_pb_out[0], mcu_pb_out[7], mcu_pb_out[5:0], mcu_wr};
 
     assign mcu_pa_in = pia_pa_out;
     assign pia_pa_in = mcu_pa_out;

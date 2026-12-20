@@ -1,6 +1,6 @@
 # [Apple IIe](https://en.wikipedia.org/wiki/Apple_IIe) for [MiSTer](https://github.com/MiSTer-devel/Main_MiSTer/wiki)
 
-> **Prebuilt Beta Bitstream (`bender65816/Apple-II_MiSTer`)**: Grab [`releases/Apple-II-bender-beta_20261219.rbf`](releases/Apple-II-bender-beta_20261219.rbf) and see [`releases/README.md`](releases/README.md) for checksums, installation steps, and the full **Single Movable Slot 4/5 Applied Engineering Phasor (12-Voice) / Mockingboard / Echo+ + Dual SSI-263AP & Votrax SC-01A Speech** changelog.
+> **Prebuilt Beta Bitstream (`bender65816/Apple-II_MiSTer`)**: Grab [`releases/Apple-II-bender-beta_20261220.rbf`](releases/Apple-II-bender-beta_20261220.rbf) and see [`releases/README.md`](releases/README.md) for checksums, installation steps, and the full **Cyclone V Resource Reclamation (`-12,074` ALMs, `-52` M10Ks, `-41` DSPs, `-1` GCLK) & Hardware-Accuracy Refactoring** changelog.
 
 This is a MiSTer port of the Apple IIe core from MiST.
 
@@ -93,6 +93,31 @@ This core is the result of the efforts of many developers over the span of years
 * **AlanSWX**: WOZ support, Super Serial Card, Mouse Card, etc.
 * **Kitrinx**: New CPU code (high accuracy 6502 and 65c02 enabling save states), NTSC Composite Decoder video module
 * **Newsdee**: Virtual Keyboard, Joy2Key, Palette and Video Presets, Save States, OSD curation.
+* **Jamie Blanks**: Cycle-accurate NMOS 6502 / WDC W65C02S CPU core.
+* **Jose Tejada (`jtcores`) & John E. Kent**: MC6805P2 MCU (`jt6805`) and MC6821 PIA used by the AppleMouse II interface card.
+* **Gary Becker**: R6551 ACIA core used by the Super Serial Card.
+* **`jtflanagan` (`AppleTini`)**: Dallas DS1216E No-Slot Clock bus protocol implementation.
+
+## Cyclone V FPGA Resource Utilization, Timing & Hardware Accuracy
+
+### Quartus Prime 17.0.2 Synthesis & 4-Corner TimeQuest STA (`5CSEBA6U23I7`, `SEED 2`)
+
+| Resource / Metric | Value | Notes |
+| --- | --- | --- |
+| **Logic Utilization (ALMs)** | `23,598 / 41,910` (`56.3%`) | `-12,074` ALMs reclaimed from `35,672` (`85.1%`) |
+| **Total Registers** | `25,103` | Zero inferred latches |
+| **Block Memory (M10K)** | `430 / 553` (`77.8%`, `3,285,477` bits) | True-dual-port M10K Main/Aux/Saturn RAM, shared video/OSK character ROM, 16 KB/drive WOZ track buffers, M10K ProDOS HDD buffer, compressed `jt6805` microcode |
+| **DSP Blocks** | `56 / 112` (`50.0%`) | `-41` DSPs reclaimed via shared dual-SSI-263 vocal tract & shift-add luma/YIQ/calibration math |
+| **Global Clock Spines** | `9 / 10` (`90.0%`) | Continuous `CLK_14M` (`14.31818 MHz`) & `CLK_VIDEO` (`57.27273 MHz`); `0` unconstrained or ripple clocks |
+| **4-Corner Setup Slack** | `+0.341 ns` worst (`0.000 ns` TNS) | `+12.390 ns` on `57.27 MHz` video clock, `+14.057 ns` on `14.318 MHz` system clock |
+| **4-Corner Hold Slack** | `+0.115 ns` worst (`0.000 ns` TNS) | Closed across Slow 100C, Slow -40C, Fast 100C, and Fast -40C |
+
+### Hardware Accuracy, Cyclone V Tradeoffs & Limitations
+
+* **CPU & Bus Cycle Fidelity**: A single runtime-switched NMOS 6502 / WDC W65C02S core steps on the falling edge of `PHI0` (`1.0205 MHz` average with authentic 65th-cycle video stretched phase from the Apple IIe timing HAL equations in Jim Sather's *Understanding the Apple IIe*). In NMOS 6502 mode, 65C02-only opcodes decode as NMOS NOPs, `JMP ($xxFF)` wraps within the page, RMW instructions issue double writes, and BCD `ADC`/`SBC` computes NMOS `N`/`Z` flags. Motherboard softswitches (`$C00x`, `$C01x`, `$C030`, `$C05x`), Language Card `$C08x` two-odd-read pre-write, `INTC8ROM` (`$C3xx` set / `$CFFF` clear), Slot 5 Saturn 256K `$C0Dx` pre-write, MC6821 PIA, R6551 ACIA, DS1216E No-Slot Clock, and Slot 7 HDD registers are all qualified on `PHI0` cycles and immune to multi-cycle `CPU_WAIT` re-triggering.
+* **Movable Slot 4 / Slot 5 Peripherals**: Because MiSTer routes one host stereo audio output and one host mouse stream, both the Applied Engineering Phasor (12-voice / Mockingboard / Echo+ with dual SSI-263AP & Votrax SC-01A speech) and the AppleMouse II (`341-0270-C` + MC6805P2 `341-0269` firmware) are synthesized as single movable card instances dynamically mapped to Slot 4 or Slot 5 with automatic OSD slot vacating. Both SSI-263AP speech sockets time-share a single switched-capacitor vocal-tract filter engine (`<= 11` `CLK_14M` ticks of collision skew at `<= 40.9 kHz` filter event rate, `0 LSB` state difference).
+* **5.25" WOZ Disk II & Slot 7 ProDOS Storage**: Both 5.25" `flux_drive` units run authentic P5A/P6A Logic State Sequencer timing with WOZ 1.0 / 2.1 bit-stream and 125 ns FLUX support, sharing one SD track loader and 16 KB per-drive M10K track buffers (`131,072` bits = ~2.5x standard GCR track capacity; extreme multi-revolution raw FLUX tracks >16 KB are clamped to 16 KB). Slot 7 implements a ProDOS MLI block-device interface (`32 MB` `.hdv` volumes) halting the CPU via `CPU_WAIT` during 512-byte HPS block transfers rather than modeling a physical Smartport/SCSI controller.
+* **Super Serial Card (`R6551`)**: Runs synchronously on `CLK_14M` using a 24-bit `1.8432 MHz` fractional phase accumulator (`0.03 ppm`) and implements the 74LS279 `/IOSEL` + `$CFFF` `$C800-$CFFF` expansion ROM flip-flop with hardcoded 9600-8N1 firmware-mode DIP switch sense defaults.
 
 ## Using the Virtual Keyboard
 

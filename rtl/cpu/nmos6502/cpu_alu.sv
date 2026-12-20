@@ -11,8 +11,10 @@
 // Flag outputs are "result flags"; the sequencer decides which flags each
 // opcode actually writes.
 
+/* verilator lint_off DECLFILENAME */
 module nmos6502_alu
 (
+	input  wire       wdc_mode,  // 1: W65C02S, 0: NMOS 6502
 	input  wire [3:0] op,        // ALU_* operation select
 	input  wire [7:0] a,         // primary operand (register side)
 	input  wire [7:0] b,         // secondary operand (memory side)
@@ -69,6 +71,9 @@ module nmos6502_alu
 	// borrow), which the NMOS-style per-nibble masking gets wrong.
 	wire [7:0]  s_cmos = sum[7:0] - ((~d_lo[4]) ? 8'h06 : 8'h00)
 	                              - ((~sum[8])  ? 8'h60 : 8'h00);
+	wire [3:0]  s_nmos_lo = d_lo[3:0] - ((~d_lo[4]) ? 4'd6 : 4'd0);
+	wire [3:0]  s_nmos_hi = sum[7:4]  - ((~sum[8])  ? 4'd6 : 4'd0);
+	wire [7:0]  s_dec     = wdc_mode ? s_cmos : {s_nmos_hi, s_nmos_lo};
 
 	always @* begin
 		result    = 8'h00;
@@ -94,7 +99,7 @@ module nmos6502_alu
 			ALU_SBC: begin
 				// Decimal only changes the result; carry and overflow
 				// come from the binary subtraction either way.
-				result    = decimal_sub ? s_cmos : sum[7:0];
+				result    = decimal_sub ? s_dec : sum[7:0];
 				carry_out = sum[8];
 				overflow  = bin_v;
 			end
@@ -131,7 +136,13 @@ module nmos6502_alu
 		endcase
 	end
 
-	assign negative = result[7];
-	assign zero     = (result == 8'h00);
+	// NMOS 6502 computes decimal Z from the binary sum and decimal ADC N
+	// prior to high-nibble +6 correction; W65C02S computes N/Z from result.
+	assign negative = (!wdc_mode && decimal_add) ? d_hi[3] :
+	                  (!wdc_mode && decimal_sub) ? sum[7]  :
+	                  result[7];
+	assign zero     = (!wdc_mode && (decimal_add || decimal_sub)) ? (sum[7:0] == 8'h00) :
+	                  (result == 8'h00);
 
 endmodule
+/* verilator lint_on DECLFILENAME */

@@ -372,9 +372,15 @@ module ssi263 #(
     input  wire        [7:0]  rom_data,    // Synchronous phoneme ROM readback
     output reg                d7,          // Status bit 7 (!A/!R, unmasked by DR=00)
     output wire               ar_n,        // Physical A/!R pin (active-low IRQ request)
-    output reg                sc01_ar,     // Votrax SC-01A A/!R pin (idle 1, 0->1 on done)
-    output reg                native_used, // Sticky flag: audible native SSI speech played
-    output wire signed [15:0] audio_out    // Mono 16-bit signed PCM
+    output reg                sc01_ar,        // Votrax SC-01A A/!R pin (idle 1, 0->1 on done)
+    output reg                native_used,    // Sticky flag: audible native SSI speech played
+    output wire signed [15:0] audio_out,      // Mono 16-bit signed PCM
+    output wire               tract_rst,      // Vocal-tract reset request
+    output wire               tract_req,      // Vocal-tract charge-transfer burst request
+    output wire       [113:0] tract_req_bus,  // Switched-capacitor burst descriptor
+    input  wire               tract_rec_we,   // Reconstruction DAC latch enable
+    input  wire signed [23:0] tract_rec_val,  // Reconstruction DAC sample value
+    input  wire signed [23:0] tract_m_output  // Per-socket resonator output node
 );
 
     // 3-valued cold latch encoding: 2'b00 = ZERO, 2'b01 = ONE, 2'b10 = UNKNOWN
@@ -1315,7 +1321,7 @@ module ssi263 #(
         end
     end
 
-    // Pipeline Stage 2 (ph0_en + 2..13 ticks): Zero-M10K MLAB SC-02 Vocal Tract
+    // Pipeline Stage 2 (ph0_en + 2 ticks): Per-socket excitation change detect & shared tract request
     reg tract_go;
     always @(posedge clk) begin
         if (cold_reset)
@@ -1324,12 +1330,190 @@ module ssi263 #(
             tract_go <= src_go;
     end
 
-    // 8 x 96-bit capacitor plate banks stored in 4 parallel 8 x 24-bit Cyclone V M10Ks
-    // (synchronous pre-addressed read 1 state ahead; zero read-during-write hazards)
-    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram0 [0:7];
-    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram1 [0:7];
-    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram2 [0:7];
-    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram3 [0:7];
+    reg        has_excitation;
+    reg        app_phase;
+    reg        app_output_open;
+    reg        app_fric1;
+    reg        app_fric2;
+    reg [3:0]  app_f1;
+    reg [3:0]  app_f2;
+    reg [3:0]  app_f2q;
+    reg [3:0]  app_f3;
+    reg [3:0]  app_f4;
+    reg [3:0]  app_voice_amp;
+    reg [3:0]  app_fric_amp;
+    reg [3:0]  app_filter_amp;
+    reg signed [23:0] app_voice_drive;
+    reg signed [23:0] app_fric_drive;
+    reg signed [23:0] m_reconstruction;
+
+    initial begin
+        d7               = 1'b0;
+        sc01_active      = 1'b0;
+        sc01_ar          = 1'b1;
+        native_used      = 1'b0;
+        r0               = 8'hC0;
+        r1               = 8'h00;
+        r2               = 8'h00;
+        r3               = 8'h80;
+        r4               = 8'hFF;
+        func_mode        = 2'd3;
+        enable_ints      = 1'b0;
+        resp_active      = 1'b0;
+        tract_go         = 1'b0;
+        has_excitation   = 1'b0;
+        app_phase        = 1'b0;
+        app_output_open  = 1'b1;
+        app_fric1        = 1'b1;
+        app_fric2        = 1'b0;
+        app_f1           = 4'd0;
+        app_f2           = 4'd0;
+        app_f2q          = 4'd0;
+        app_f3           = 4'd0;
+        app_f4           = 4'd0;
+        app_voice_amp    = 4'd0;
+        app_fric_amp     = 4'd0;
+        app_filter_amp   = 4'd0;
+        app_voice_drive  = 24'sd0;
+        app_fric_drive   = 24'sd0;
+        m_reconstruction = 24'sd0;
+    end
+
+    wire ev_changed = ev_phase_edge ||
+                      (ev_phase       != app_phase) ||
+                      (ev_fric1       != app_fric1) ||
+                      (ev_fric2       != app_fric2) ||
+                      (ev_f1          != app_f1) ||
+                      (ev_f2          != app_f2) ||
+                      (ev_f2q         != app_f2q) ||
+                      (ev_f3          != app_f3) ||
+                      (ev_f4          != app_f4) ||
+                      (ev_voice_amp   != app_voice_amp) ||
+                      (ev_fric_amp    != app_fric_amp) ||
+                      (ev_filter_amp  != app_filter_amp) ||
+                      (ev_voice_drive != app_voice_drive) ||
+                      (ev_fric_drive  != app_fric_drive);
+
+    wire ev_active   = has_excitation || (ev_voice_drive != 24'sd0) || (ev_fric_drive != 24'sd0);
+    assign tract_rst = cold_reset || (SSI263_AP && reset);
+    assign tract_req = (!tract_rst) && tract_go && ev_active && ev_changed;
+
+    assign tract_req_bus = {
+        (ev_phase_edge && !ev_phase), // [113]     req_phi0
+        (ev_phase_edge &&  ev_phase), // [112]     req_phi1
+        ev_phase,                     // [111]     req_phase
+        ev_output_open,               // [110]     req_output_open
+        ev_fric1,                     // [109]     req_fric1
+        ev_fric2,                     // [108]     req_fric2
+        app_f2q,                      // [107:104] req_old_f2q
+        ev_f1,                        // [103:100] req_f1
+        ev_f2,                        // [99:96]   req_f2
+        ev_f2q,                       // [95:92]   req_f2q
+        ev_f3,                        // [91:88]   req_f3
+        ev_f4,                        // [87:84]   req_f4
+        ev_voice_amp,                 // [83:80]   req_voice_amp
+        ev_fric_amp,                  // [79:76]   req_fric_amp
+        ev_filter_amp,                // [75:72]   req_filter_amp
+        app_fric_drive,               // [71:48]   req_old_fric
+        ev_voice_drive,               // [47:24]   req_voice_drive
+        ev_fric_drive                 // [23:0]    req_fric_drive
+    };
+
+    always @(posedge clk) begin
+        if (tract_rst) begin
+            has_excitation   <= 1'b0;
+            app_phase        <= 1'b0;
+            app_output_open  <= 1'b1;
+            app_fric1        <= 1'b1;
+            app_fric2        <= 1'b0;
+            app_f1           <= 4'd0;
+            app_f2           <= 4'd0;
+            app_f2q          <= 4'd0;
+            app_f3           <= 4'd0;
+            app_f4           <= 4'd0;
+            app_voice_amp    <= 4'd0;
+            app_fric_amp     <= 4'd0;
+            app_filter_amp   <= 4'd0;
+            app_voice_drive  <= 24'sd0;
+            app_fric_drive   <= 24'sd0;
+            m_reconstruction <= 24'sd0;
+        end else begin
+            if (tract_rec_we)
+                m_reconstruction <= tract_rec_val;
+
+            if (tract_go) begin
+                if (!ev_active) begin
+                    app_phase       <= ev_phase;
+                    app_output_open <= ev_output_open;
+                    app_fric1       <= ev_fric1;
+                    app_fric2       <= ev_fric2;
+                    app_f1          <= ev_f1;
+                    app_f2          <= ev_f2;
+                    app_f2q         <= ev_f2q;
+                    app_f3          <= ev_f3;
+                    app_f4          <= ev_f4;
+                    app_voice_amp   <= ev_voice_amp;
+                    app_fric_amp    <= ev_fric_amp;
+                    app_filter_amp  <= ev_filter_amp;
+                    app_voice_drive <= ev_voice_drive;
+                    app_fric_drive  <= ev_fric_drive;
+                end else begin
+                    has_excitation <= 1'b1;
+                    if (!ev_changed) begin
+                        if (ev_output_open && !tract_rec_we)
+                            m_reconstruction <= tract_m_output;
+                        app_output_open <= ev_output_open;
+                    end else begin
+                        app_phase       <= ev_phase;
+                        app_output_open <= ev_output_open;
+                        app_fric1       <= ev_fric1;
+                        app_fric2       <= ev_fric2;
+                        app_f1          <= ev_f1;
+                        app_f2          <= ev_f2;
+                        app_f2q         <= ev_f2q;
+                        app_f3          <= ev_f3;
+                        app_f4          <= ev_f4;
+                        app_voice_amp   <= ev_voice_amp;
+                        app_fric_amp    <= ev_fric_amp;
+                        app_filter_amp  <= ev_filter_amp;
+                        app_voice_drive <= ev_voice_drive;
+                        app_fric_drive  <= ev_fric_drive;
+                    end
+                end
+            end
+        end
+    end
+
+    wire signed [31:0] scaled_out  = m_reconstruction * OUTPUT_GAIN;
+    wire signed [30:0] shifted_out = scaled_out[31:1];
+    assign audio_out = (shifted_out > 31'sd32767)  ? 16'sh7FFF :
+                       (shifted_out < -31'sd32768) ? 16'sh8000 : shifted_out[15:0];
+
+endmodule
+
+// Shared Dual-Socket SSI-263A / Votrax SC-02 Switched-Capacitor Vocal-Tract Engine
+// Multiplexes one 6-term charge-transfer MAC, reciprocal divider, and four 16x24 M10Ks
+// ({sock_sel, bank[2:0]}) across two SSI-263AP sockets (9 ticks Phi0 / 11 ticks Phi1).
+module ssi263_tract (
+    input  wire               clk,
+    input  wire               tract_rst_0,
+    input  wire               tract_req_0,
+    input  wire       [113:0] tract_req_bus_0,
+    output wire               tract_rec_we_0,
+    output wire signed [23:0] tract_m_output_0,
+    input  wire               tract_rst_1,
+    input  wire               tract_req_1,
+    input  wire       [113:0] tract_req_bus_1,
+    output wire               tract_rec_we_1,
+    output wire signed [23:0] tract_m_output_1,
+    output reg  signed [23:0] tract_rec_val
+);
+
+    // 16 x 96-bit capacitor plate banks (2 sockets x 8 banks) in 4 reset-free 16 x 24-bit M10Ks
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram0 [0:15];
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram1 [0:15];
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram2 [0:15];
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram3 [0:15];
 
     localparam [4:0]
         ST_IDLE  = 5'd0,
@@ -1356,13 +1540,25 @@ module ssi263 #(
         ST_INIT  = 5'd21;
 
     (* syn_encoding = "user" *) reg [4:0] t_state;
-    reg [2:0] init_idx;
+    reg [3:0] init_idx;
+    reg [3:0] init_end;
+    reg       prev_rst0;
+    reg       prev_rst1;
+    reg       sock_sel;
 
-    reg        has_excitation;
-    reg        app_phase;
+    // 2-deep fall-through pending burst FIFO per socket
+    reg [1:0]   pend_cnt [0:1];
+    reg         pend_rd  [0:1];
+    reg         pend_wr  [0:1];
+    reg [113:0] pend_bus [0:1][0:1];
+
+    // Active-burst latched parameters & intra-burst temporaries (single shared set)
+    reg        tr_phi0;
+    reg        tr_phi1;
     reg        app_output_open;
     reg        app_fric1;
     reg        app_fric2;
+    reg [3:0]  tr_old_f2q;
     reg [3:0]  app_f1;
     reg [3:0]  app_f2;
     reg [3:0]  app_f2q;
@@ -1371,52 +1567,93 @@ module ssi263 #(
     reg [3:0]  app_voice_amp;
     reg [3:0]  app_fric_amp;
     reg [3:0]  app_filter_amp;
+    reg signed [23:0] tr_old_fric;
     reg signed [23:0] app_voice_drive;
     reg signed [23:0] app_fric_drive;
-
-    reg        tr_phi0;
-    reg        tr_phi1;
-    reg [3:0]  tr_old_f2q;
-    reg signed [23:0] tr_old_fric;
     reg signed [23:0] tr_old_voice;
     reg signed [23:0] tr_old_f1;
     reg signed [23:0] tr_delta;
     reg signed [23:0] tr_edge_delta;
 
-    reg signed [23:0] m_voice;
-    reg signed [23:0] m_fric1;
-    reg signed [23:0] m_fric2_source;
-    reg signed [23:0] m_fric2_shape;
-    reg signed [23:0] m_c143_plate;
-    reg signed [23:0] m_c151_plate;
-    reg signed [23:0] m_c150_delta;
-    reg signed [24:0] m_c151_delta;
-    reg signed [23:0] m_output;
-    reg signed [23:0] m_reconstruction;
+    // Persistent per-socket analog node & 5-section resonator states
+    reg signed [23:0] m_voice        [0:1];
+    reg signed [23:0] m_fric1        [0:1];
+    reg signed [23:0] m_fric2_source [0:1];
+    reg signed [23:0] m_fric2_shape  [0:1];
+    reg signed [23:0] m_c143_plate   [0:1];
+    reg signed [23:0] m_c151_plate   [0:1];
+    reg signed [23:0] m_c150_delta   [0:1];
+    reg signed [24:0] m_c151_delta   [0:1];
+    reg signed [23:0] m_output       [0:1];
 
-    reg signed [23:0] f1_out, f1_hist, f1_fixed;
-    reg signed [23:0] f2_out, f2_hist, f2_fixed;
-    reg signed [23:0] f3_out, f3_hist, f3_fixed;
-    reg signed [23:0] f4_out, f4_hist, f4_fixed;
-    reg signed [23:0] f5_out, f5_hist, f5_fixed;
+    reg signed [23:0] f1_out [0:1], f1_hist [0:1], f1_fixed [0:1];
+    reg signed [23:0] f2_out [0:1], f2_hist [0:1], f2_fixed [0:1];
+    reg signed [23:0] f3_out [0:1], f3_hist [0:1], f3_fixed [0:1];
+    reg signed [23:0] f4_out [0:1], f4_hist [0:1], f4_fixed [0:1];
+    reg signed [23:0] f5_out [0:1], f5_hist [0:1], f5_fixed [0:1];
 
+    reg signed [23:0] rd_p0, rd_p1, rd_p2, rd_p3;
+
+    integer ti;
     initial begin
-        d7               = 1'b0;
-        sc01_active      = 1'b0;
-        sc01_ar          = 1'b1;
-        native_used      = 1'b0;
-        r0               = 8'hC0;
-        r1               = 8'h00;
-        r2               = 8'h00;
-        r3               = 8'h80;
-        r4               = 8'hFF;
-        func_mode        = 2'd3;
-        enable_ints      = 1'b0;
-        resp_active      = 1'b0;
-        t_state          = ST_INIT;
-        init_idx         = 3'd0;
-        m_output         = 24'sd0;
-        m_reconstruction = 24'sd0;
+        for (ti = 0; ti < 16; ti = ti + 1) begin
+            plate_ram0[ti] = 24'sd0;
+            plate_ram1[ti] = 24'sd0;
+            plate_ram2[ti] = 24'sd0;
+            plate_ram3[ti] = 24'sd0;
+        end
+        rd_p0           = 24'sd0;
+        rd_p1           = 24'sd0;
+        rd_p2           = 24'sd0;
+        rd_p3           = 24'sd0;
+        t_state         = ST_INIT;
+        init_idx        = 4'd0;
+        init_end        = 4'd15;
+        prev_rst0       = 1'b0;
+        prev_rst1       = 1'b0;
+        sock_sel        = 1'b0;
+        tr_phi0         = 1'b0;
+        tr_phi1         = 1'b0;
+        app_output_open = 1'b1;
+        app_fric1       = 1'b1;
+        app_fric2       = 1'b0;
+        tr_old_f2q      = 4'd0;
+        app_f1          = 4'd0;
+        app_f2          = 4'd0;
+        app_f2q         = 4'd0;
+        app_f3          = 4'd0;
+        app_f4          = 4'd0;
+        app_voice_amp   = 4'd0;
+        app_fric_amp    = 4'd0;
+        app_filter_amp  = 4'd0;
+        tr_old_fric     = 24'sd0;
+        app_voice_drive = 24'sd0;
+        app_fric_drive  = 24'sd0;
+        tr_old_voice    = 24'sd0;
+        tr_old_f1       = 24'sd0;
+        tr_delta        = 24'sd0;
+        tr_edge_delta   = 24'sd0;
+        for (ti = 0; ti < 2; ti = ti + 1) begin
+            pend_cnt[ti]       = 2'd0;
+            pend_rd[ti]        = 1'b0;
+            pend_wr[ti]        = 1'b0;
+            pend_bus[ti][0]    = 114'd0;
+            pend_bus[ti][1]    = 114'd0;
+            m_voice[ti]        = 24'sd0;
+            m_fric1[ti]        = 24'sd0;
+            m_fric2_source[ti] = 24'sd0;
+            m_fric2_shape[ti]  = 24'sd0;
+            m_c143_plate[ti]   = 24'sd0;
+            m_c151_plate[ti]   = 24'sd0;
+            m_c150_delta[ti]   = 24'sd0;
+            m_c151_delta[ti]   = 25'sd0;
+            m_output[ti]       = 24'sd0;
+            f1_out[ti] = 24'sd0; f1_hist[ti] = 24'sd0; f1_fixed[ti] = 24'sd0;
+            f2_out[ti] = 24'sd0; f2_hist[ti] = 24'sd0; f2_fixed[ti] = 24'sd0;
+            f3_out[ti] = 24'sd0; f3_hist[ti] = 24'sd0; f3_fixed[ti] = 24'sd0;
+            f4_out[ti] = 24'sd0; f4_hist[ti] = 24'sd0; f4_fixed[ti] = 24'sd0;
+            f5_out[ti] = 24'sd0; f5_hist[ti] = 24'sd0; f5_fixed[ti] = 24'sd0;
+        end
     end
 
     function signed [23:0] sat24(input signed [25:0] v);
@@ -1484,6 +1721,23 @@ module ssi263 #(
         end
     endfunction
 
+    // Active socket state aliases for the shared arithmetic datapath
+    wire signed [23:0] cur_voice        = m_voice[sock_sel];
+    wire signed [23:0] cur_fric1        = m_fric1[sock_sel];
+    wire signed [23:0] cur_fric2_source = m_fric2_source[sock_sel];
+    wire signed [23:0] cur_fric2_shape  = m_fric2_shape[sock_sel];
+    wire signed [23:0] cur_c143_plate   = m_c143_plate[sock_sel];
+    wire signed [23:0] cur_c151_plate   = m_c151_plate[sock_sel];
+    wire signed [23:0] cur_c150_delta   = m_c150_delta[sock_sel];
+    wire signed [24:0] cur_c151_delta   = m_c151_delta[sock_sel];
+    wire signed [23:0] cur_output       = m_output[sock_sel];
+
+    wire signed [23:0] cur_f1_out = f1_out[sock_sel], cur_f1_hist = f1_hist[sock_sel], cur_f1_fixed = f1_fixed[sock_sel];
+    wire signed [23:0] cur_f2_out = f2_out[sock_sel], cur_f2_hist = f2_hist[sock_sel], cur_f2_fixed = f2_fixed[sock_sel];
+    wire signed [23:0] cur_f3_out = f3_out[sock_sel], cur_f3_hist = f3_hist[sock_sel], cur_f3_fixed = f3_fixed[sock_sel];
+    wire signed [23:0] cur_f4_out = f4_out[sock_sel], cur_f4_hist = f4_hist[sock_sel], cur_f4_fixed = f4_fixed[sock_sel];
+    wire signed [23:0] cur_f5_out = f5_out[sock_sel], cur_f5_hist = f5_hist[sock_sel], cur_f5_fixed = f5_fixed[sock_sel];
+
     // Synchronous M10K read (pre-addressed 1 state ahead) & shared 6-term MAC + Exact Reciprocal Divider
     reg [2:0]          next_rd_bank;
     reg [2:0]          rd_bank;
@@ -1496,7 +1750,6 @@ module ssi263 #(
     reg signed [25:0]  s0_v, s1_v, s2_v, s3_v;
     reg [13:0]         div_den;
 
-    reg signed [23:0]  rd_p0, rd_p1, rd_p2, rd_p3;
     always @(*) begin
         case (t_state)
             ST_P0_4:  next_rd_bank = 3'd1;
@@ -1543,43 +1796,43 @@ module ssi263 #(
         sub1_a = 24'sd0; sub1_b = 24'sd0;
         case (t_state)
             ST_P0_3, ST_P1_2: begin
-                sub0_a = app_fric_drive; sub0_b = tr_old_fric;
+                sub0_a = app_fric_drive;   sub0_b = tr_old_fric;
             end
             ST_P0_6: begin
-                sub1_a = f2_out;         sub1_b = f1_out;
+                sub1_a = cur_f2_out;       sub1_b = cur_f1_out;
             end
             ST_P0_7: begin
-                sub0_a = f2_hist;        sub0_b = f2_fixed;
-                sub1_a = m_c143_plate;   sub1_b = m_fric1;
+                sub0_a = cur_f2_hist;      sub0_b = cur_f2_fixed;
+                sub1_a = cur_c143_plate;   sub1_b = cur_fric1;
             end
             ST_P0_8: begin
-                sub1_a = f4_out;         sub1_b = f3_out;
+                sub1_a = cur_f4_out;       sub1_b = cur_f3_out;
             end
             ST_P0_9: begin
-                sub0_a = f4_hist;        sub0_b = f4_fixed;
+                sub0_a = cur_f4_hist;      sub0_b = cur_f4_fixed;
             end
             ST_P1_3: begin
-                sub1_a = m_fric2_source; sub1_b = m_c151_plate;
+                sub1_a = cur_fric2_source; sub1_b = cur_c151_plate;
             end
             ST_P1_5: begin
-                sub0_a = m_voice;        sub0_b = tr_old_voice;
-                sub1_a = f1_out;         sub1_b = m_voice;
+                sub0_a = cur_voice;        sub0_b = tr_old_voice;
+                sub1_a = cur_f1_out;       sub1_b = cur_voice;
             end
             ST_P1_6: begin
-                sub0_a = f1_hist;        sub0_b = f1_fixed;
+                sub0_a = cur_f1_hist;      sub0_b = cur_f1_fixed;
             end
             ST_P1_7: begin
-                sub0_a = f1_out;         sub0_b = tr_old_f1;
-                sub1_a = f3_out;         sub1_b = f2_out;
+                sub0_a = cur_f1_out;       sub0_b = tr_old_f1;
+                sub1_a = cur_f3_out;       sub1_b = cur_f2_out;
             end
             ST_P1_8: begin
-                sub0_a = f3_hist;        sub0_b = f3_fixed;
+                sub0_a = cur_f3_hist;      sub0_b = cur_f3_fixed;
             end
             ST_P1_9: begin
-                sub1_a = f5_out;         sub1_b = f4_out;
+                sub1_a = cur_f5_out;       sub1_b = cur_f4_out;
             end
             ST_P1_10: begin
-                sub0_a = f5_hist;        sub0_b = f5_fixed;
+                sub0_a = cur_f5_hist;      sub0_b = cur_f5_fixed;
             end
             default: ;
         endcase
@@ -1601,7 +1854,7 @@ module ssi263 #(
         case (t_state)
             ST_P0_1: begin
                 s0_c    = 16'sd3600;
-                s0_v    = {{2{m_fric2_shape[23]}}, m_fric2_shape};
+                s0_v    = {{2{cur_fric2_shape[23]}}, cur_fric2_shape};
                 div_den = 14'd3900;
             end
             ST_P0_2: begin
@@ -1634,20 +1887,20 @@ module ssi263 #(
                 if (tr_phi0) begin
                     p_mask = app_f2q;
                     s0_c   = 16'sd6800;
-                    s0_v   = {{2{f2_hist[23]}}, f2_hist};
+                    s0_v   = {{2{cur_f2_hist[23]}}, cur_f2_hist};
                     s1_c   = 16'sd4700;
                     s1_v   = sub1_26;
                 end else begin
                     p_mask = f2q_new_mask;
                     s0_c   = $signed({2'b00, f2q_keep_den});
-                    s0_v   = {{2{f2_hist[23]}}, f2_hist};
+                    s0_v   = {{2{cur_f2_hist[23]}}, cur_f2_hist};
                 end
             end
             ST_P0_7: begin
                 rd_bank  = 3'd5;
                 p_en     = 1'b1;
                 p_mask   = app_f2;
-                p_target = {f2_hist[23], f2_hist};
+                p_target = {cur_f2_hist[23], cur_f2_hist};
                 s0_c     = 16'sd500;
                 s0_v     = sub0_26;
                 s1_c     = -16'sd1000;
@@ -1656,7 +1909,7 @@ module ssi263 #(
             end
             ST_P0_8: begin
                 s0_c    = 16'sd4300;
-                s0_v    = {{2{f4_hist[23]}}, f4_hist};
+                s0_v    = {{2{cur_f4_hist[23]}}, cur_f4_hist};
                 s1_c    = 16'sd4700;
                 s1_v    = sub1_26;
                 div_den = 14'd4500;
@@ -1665,7 +1918,7 @@ module ssi263 #(
                 rd_bank  = 3'd7;
                 p_en     = 1'b1;
                 p_mask   = app_f4;
-                p_target = {f4_hist[23], f4_hist};
+                p_target = {cur_f4_hist[23], cur_f4_hist};
                 s0_c     = 16'sd1670;
                 s0_v     = sub0_26;
                 div_den  = 14'd4300;
@@ -1673,7 +1926,7 @@ module ssi263 #(
 
             ST_P1_1: begin
                 s0_c    = -16'sd3600;
-                s0_v    = {{2{m_fric2_source[23]}}, m_fric2_source};
+                s0_v    = {{2{cur_fric2_source[23]}}, cur_fric2_source};
                 div_den = 14'd3900;
             end
             ST_P1_3: begin
@@ -1692,11 +1945,11 @@ module ssi263 #(
                 div_den = 14'd11700;
                 if (tr_phi1) begin
                     s0_c = 16'sd11500;
-                    s0_v = {{2{f1_hist[23]}}, f1_hist};
+                    s0_v = {{2{cur_f1_hist[23]}}, cur_f1_hist};
                     s1_c = 16'sd2700;
                     s1_v = sub1_26;
                     s2_c = -16'sd2700;
-                    s2_v = {{2{m_voice[23]}}, m_voice};
+                    s2_v = {{2{cur_voice[23]}}, cur_voice};
                 end else begin
                     s0_c = -16'sd5400;
                     s0_v = sub0_26;
@@ -1706,7 +1959,7 @@ module ssi263 #(
                 rd_bank  = 3'd4;
                 p_en     = 1'b1;
                 p_mask   = app_f1;
-                p_target = {f1_hist[23], f1_hist};
+                p_target = {cur_f1_hist[23], cur_f1_hist};
                 s0_c     = 16'sd250;
                 s0_v     = sub0_26;
                 div_den  = 14'd11500;
@@ -1715,7 +1968,7 @@ module ssi263 #(
                 div_den = 14'd4900;
                 if (tr_phi1) begin
                     s0_c = 16'sd4700;
-                    s0_v = {{2{f3_hist[23]}}, f3_hist};
+                    s0_v = {{2{cur_f3_hist[23]}}, cur_f3_hist};
                     s1_c = 16'sd3900;
                     s1_v = sub1_26;
                     s2_c = -16'sd2000;
@@ -1729,7 +1982,7 @@ module ssi263 #(
                 rd_bank  = 3'd6;
                 p_en     = 1'b1;
                 p_mask   = app_f3;
-                p_target = {f3_hist[23], f3_hist};
+                p_target = {cur_f3_hist[23], cur_f3_hist};
                 s0_c     = 16'sd820;
                 s0_v     = sub0_26;
                 div_den  = 14'd4700;
@@ -1737,12 +1990,12 @@ module ssi263 #(
             ST_P1_9: begin
                 div_den = 14'd3730;
                 s2_c    = -16'sd1150;
-                s2_v    = {{2{m_c150_delta[23]}}, m_c150_delta};
+                s2_v    = {{2{cur_c150_delta[23]}}, cur_c150_delta};
                 s3_c    = -16'sd3700;
-                s3_v    = {m_c151_delta[24], m_c151_delta};
+                s3_v    = {cur_c151_delta[24], cur_c151_delta};
                 if (tr_phi1) begin
                     s0_c = 16'sd3450;
-                    s0_v = {{2{f5_hist[23]}}, f5_hist};
+                    s0_v = {{2{cur_f5_hist[23]}}, cur_f5_hist};
                     s1_c = 16'sd4700;
                     s1_v = sub1_26;
                 end
@@ -1757,18 +2010,18 @@ module ssi263 #(
                 p_en     = 1'b1;
                 p_neg    = tr_phi1;
                 p_mask   = app_filter_amp;
-                p_target = {f5_out[23], f5_out};
+                p_target = {cur_f5_out[23], cur_f5_out};
                 div_den  = 14'd2750;
                 if (tr_phi1) begin
                     s0_c = 16'sd2700;
-                    s0_v = {{2{m_output[23]}}, m_output};
+                    s0_v = {{2{cur_output[23]}}, cur_output};
                 end
             end
             default: ;
         endcase
     end
 
-    // Shared 6-input multiplier tree (4 plate terms reused for s2/s3 when p_en==0)
+    // Single shared 6-input multiplier tree & exact reciprocal divider
     wire signed [24:0] rp0_s = $signed({rd_p0[23], rd_p0});
     wire signed [24:0] rp1_s = $signed({rd_p1[23], rd_p1});
     wire signed [24:0] rp2_s = $signed({rd_p2[23], rd_p2});
@@ -1827,7 +2080,7 @@ module ssi263 #(
                                (abs_n >= {7'd0, div_den, 23'd0}) ? (div_neg ? (-24'sd8388607 - 24'sd1) : 24'sd8388607) :
                                q_signed;
 
-    // MLAB write-port signals (single write address/value + 4-bit per-plate enable)
+    // M10K write-port signals ({sock_sel, wr_bank} or 4-bit init_idx clear sweep)
     reg [2:0]          wr_bank;
     reg [3:0]          wr_mask;
     reg signed [23:0]  wr_val;
@@ -1837,31 +2090,34 @@ module ssi263 #(
         wr_mask = 4'h0;
         wr_val  = 24'sd0;
         case (t_state)
-            ST_INIT:  begin wr_bank = init_idx; wr_mask = 4'hF;           wr_val = 24'sd0;          end
-            ST_P0_1:  begin wr_bank = 3'd0;     wr_mask = app_voice_amp;  wr_val = 24'sd0;          end
-            ST_P0_2:  begin wr_bank = 3'd4;     wr_mask = app_f1;         wr_val = 24'sd0;          end
-            ST_P0_3:  begin wr_bank = 3'd6;     wr_mask = app_f3;         wr_val = 24'sd0;          end
-            ST_P0_4:  begin wr_bank = 3'd3;     wr_mask = app_filter_amp; wr_val = f5_out;          end
-            ST_P0_5:  begin wr_bank = 3'd1;     wr_mask = app_fric_amp;   wr_val = app_fric_drive;  end
+            ST_INIT:  begin wr_bank = 3'd0; wr_mask = 4'hF;           wr_val = 24'sd0;          end
+            ST_P0_1:  begin wr_bank = 3'd0; wr_mask = app_voice_amp;  wr_val = 24'sd0;          end
+            ST_P0_2:  begin wr_bank = 3'd4; wr_mask = app_f1;         wr_val = 24'sd0;          end
+            ST_P0_3:  begin wr_bank = 3'd6; wr_mask = app_f3;         wr_val = 24'sd0;          end
+            ST_P0_4:  begin wr_bank = 3'd3; wr_mask = app_filter_amp; wr_val = cur_f5_out;      end
+            ST_P0_5:  begin wr_bank = 3'd1; wr_mask = app_fric_amp;   wr_val = app_fric_drive;  end
             ST_P0_6:  begin
                 wr_bank = 3'd2;
                 wr_mask = (tr_phi0 || (f2q_new_mask != 4'h0)) ? app_f2q : 4'h0;
                 wr_val  = div_q;
             end
-            ST_P0_7:  begin wr_bank = 3'd5;     wr_mask = app_f2;         wr_val = f2_hist;         end
-            ST_P0_9:  begin wr_bank = 3'd7;     wr_mask = app_f4;         wr_val = f4_hist;         end
+            ST_P0_7:  begin wr_bank = 3'd5; wr_mask = app_f2;         wr_val = cur_f2_hist;     end
+            ST_P0_9:  begin wr_bank = 3'd7; wr_mask = app_f4;         wr_val = cur_f4_hist;     end
 
-            ST_P1_1:  begin wr_bank = 3'd1;     wr_mask = app_fric_amp;   wr_val = 24'sd0;          end
-            ST_P1_2:  begin wr_bank = 3'd2;     wr_mask = app_f2q;        wr_val = 24'sd0;          end
-            ST_P1_3:  begin wr_bank = 3'd5;     wr_mask = app_f2;         wr_val = 24'sd0;          end
-            ST_P1_4:  begin wr_bank = 3'd0;     wr_mask = app_voice_amp;  wr_val = app_voice_drive; end
-            ST_P1_5:  begin wr_bank = 3'd7;     wr_mask = app_f4;         wr_val = 24'sd0;          end
-            ST_P1_6:  begin wr_bank = 3'd4;     wr_mask = app_f1;         wr_val = f1_hist;         end
-            ST_P1_8:  begin wr_bank = 3'd6;     wr_mask = app_f3;         wr_val = f3_hist;         end
-            ST_P1_11: begin wr_bank = 3'd3;     wr_mask = app_filter_amp; wr_val = f5_out;          end
+            ST_P1_1:  begin wr_bank = 3'd1; wr_mask = app_fric_amp;   wr_val = 24'sd0;          end
+            ST_P1_2:  begin wr_bank = 3'd2; wr_mask = app_f2q;        wr_val = 24'sd0;          end
+            ST_P1_3:  begin wr_bank = 3'd5; wr_mask = app_f2;         wr_val = 24'sd0;          end
+            ST_P1_4:  begin wr_bank = 3'd0; wr_mask = app_voice_amp;  wr_val = app_voice_drive; end
+            ST_P1_5:  begin wr_bank = 3'd7; wr_mask = app_f4;         wr_val = 24'sd0;          end
+            ST_P1_6:  begin wr_bank = 3'd4; wr_mask = app_f1;         wr_val = cur_f1_hist;     end
+            ST_P1_8:  begin wr_bank = 3'd6; wr_mask = app_f3;         wr_val = cur_f3_hist;     end
+            ST_P1_11: begin wr_bank = 3'd3; wr_mask = app_filter_amp; wr_val = cur_f5_out;      end
             default: ;
         endcase
     end
+
+    wire [3:0] wr_addr      = (t_state == ST_INIT) ? init_idx : {sock_sel, wr_bank};
+    wire [3:0] next_rd_addr = {sock_sel, next_rd_bank};
 
     // Shared post-divider 26-bit accumulator + saturator across all t_state steps
     reg signed [23:0] acc_base;
@@ -1870,19 +2126,19 @@ module ssi263 #(
         acc_base = 24'sd0;
         acc_sub  = 1'b0;
         case (t_state)
-            ST_P0_1, ST_P0_3, ST_P1_2:          begin acc_base = m_fric2_source; acc_sub = 1'b0; end
-            ST_P0_2, ST_P0_4, ST_P1_1, ST_P1_3: begin acc_base = m_fric2_shape;  acc_sub = 1'b0; end
-            ST_P0_5:                            begin acc_base = m_fric1;        acc_sub = 1'b1; end
-            ST_P0_7:                            begin acc_base = f2_out;         acc_sub = 1'b1; end
-            ST_P0_9:                            begin acc_base = f4_out;         acc_sub = 1'b1; end
-            ST_P1_4:                            begin acc_base = m_voice;        acc_sub = 1'b1; end
-            ST_P1_5:                            begin acc_base = f1_hist;        acc_sub = 1'b0; end
-            ST_P1_6:                            begin acc_base = f1_out;         acc_sub = 1'b1; end
-            ST_P1_7:                            begin acc_base = f3_hist;        acc_sub = 1'b0; end
-            ST_P1_8:                            begin acc_base = f3_out;         acc_sub = 1'b1; end
-            ST_P1_9:                            begin acc_base = f5_hist;        acc_sub = 1'b0; end
-            ST_P1_10:                           begin acc_base = f5_out;         acc_sub = 1'b1; end
-            ST_P1_11:                           begin acc_base = m_output;       acc_sub = 1'b1; end
+            ST_P0_1, ST_P0_3, ST_P1_2:          begin acc_base = cur_fric2_source; acc_sub = 1'b0; end
+            ST_P0_2, ST_P0_4, ST_P1_1, ST_P1_3: begin acc_base = cur_fric2_shape;  acc_sub = 1'b0; end
+            ST_P0_5:                            begin acc_base = cur_fric1;        acc_sub = 1'b1; end
+            ST_P0_7:                            begin acc_base = cur_f2_out;       acc_sub = 1'b1; end
+            ST_P0_9:                            begin acc_base = cur_f4_out;       acc_sub = 1'b1; end
+            ST_P1_4:                            begin acc_base = cur_voice;        acc_sub = 1'b1; end
+            ST_P1_5:                            begin acc_base = cur_f1_hist;      acc_sub = 1'b0; end
+            ST_P1_6:                            begin acc_base = cur_f1_out;       acc_sub = 1'b1; end
+            ST_P1_7:                            begin acc_base = cur_f3_hist;      acc_sub = 1'b0; end
+            ST_P1_8:                            begin acc_base = cur_f3_out;       acc_sub = 1'b1; end
+            ST_P1_9:                            begin acc_base = cur_f5_hist;      acc_sub = 1'b0; end
+            ST_P1_10:                           begin acc_base = cur_f5_out;       acc_sub = 1'b1; end
+            ST_P1_11:                           begin acc_base = cur_output;       acc_sub = 1'b1; end
             default: ;
         endcase
     end
@@ -1890,272 +2146,323 @@ module ssi263 #(
     wire signed [25:0] acc_divq_26 = acc_sub ? -$signed({{2{div_q[23]}}, div_q}) : $signed({{2{div_q[23]}}, div_q});
     wire signed [23:0] acc_sat     = sat24(acc_base_26 + acc_divq_26);
 
+    // Reset-free synchronous M10K read/write block (preserves Cyclone V M10K inference)
     always @(posedge clk) begin
-        if (wr_mask[0]) plate_ram0[wr_bank] <= wr_val;
-        if (wr_mask[1]) plate_ram1[wr_bank] <= wr_val;
-        if (wr_mask[2]) plate_ram2[wr_bank] <= wr_val;
-        if (wr_mask[3]) plate_ram3[wr_bank] <= wr_val;
-        rd_p0 <= plate_ram0[next_rd_bank];
-        rd_p1 <= plate_ram1[next_rd_bank];
-        rd_p2 <= plate_ram2[next_rd_bank];
-        rd_p3 <= plate_ram3[next_rd_bank];
+        if (wr_mask[0]) plate_ram0[wr_addr] <= wr_val;
+        if (wr_mask[1]) plate_ram1[wr_addr] <= wr_val;
+        if (wr_mask[2]) plate_ram2[wr_addr] <= wr_val;
+        if (wr_mask[3]) plate_ram3[wr_addr] <= wr_val;
+        rd_p0 <= plate_ram0[next_rd_addr];
+        rd_p1 <= plate_ram1[next_rd_addr];
+        rd_p2 <= plate_ram2[next_rd_addr];
+        rd_p3 <= plate_ram3[next_rd_addr];
     end
 
-    wire ev_changed = ev_phase_edge ||
-                      (ev_phase       != app_phase) ||
-                      (ev_fric1       != app_fric1) ||
-                      (ev_fric2       != app_fric2) ||
-                      (ev_f1          != app_f1) ||
-                      (ev_f2          != app_f2) ||
-                      (ev_f2q         != app_f2q) ||
-                      (ev_f3          != app_f3) ||
-                      (ev_f4          != app_f4) ||
-                      (ev_voice_amp   != app_voice_amp) ||
-                      (ev_fric_amp    != app_fric_amp) ||
-                      (ev_filter_amp  != app_filter_amp) ||
-                      (ev_voice_drive != app_voice_drive) ||
-                      (ev_fric_drive  != app_fric_drive);
+    // Zero-dead-cycle reconstruction sample commit outputs
+    reg rec_stb;
+    always @(*) begin
+        rec_stb       = 1'b0;
+        tract_rec_val = cur_output;
+        if (t_state == ST_P0_9 && app_output_open) begin
+            rec_stb       = 1'b1;
+            tract_rec_val = cur_output;
+        end else if (t_state == ST_P1_11 && app_output_open) begin
+            rec_stb       = 1'b1;
+            tract_rec_val = tr_phi1 ? div_q : acc_sat;
+        end
+    end
+
+    assign tract_rec_we_0   = rec_stb && (sock_sel == 1'b0) && !tract_rst_0;
+    assign tract_rec_we_1   = rec_stb && (sock_sel == 1'b1) && !tract_rst_1;
+    assign tract_m_output_0 = m_output[0];
+    assign tract_m_output_1 = m_output[1];
+
+    // Dual-socket burst arbiter (Socket 0 priority on simultaneous idle request;
+    // alternating priority on back-to-back burst completion)
+    wire         both_rst    = tract_rst_0 & tract_rst_1;
+    wire         new_rst0    = tract_rst_0 & ~prev_rst0;
+    wire         new_rst1    = tract_rst_1 & ~prev_rst1;
+    wire         has_pend_0  = (pend_cnt[0] != 2'd0);
+    wire         has_pend_1  = (pend_cnt[1] != 2'd0);
+    wire         avail_0     = (!tract_rst_0) && (has_pend_0 || tract_req_0);
+    wire         avail_1     = (!tract_rst_1) && (has_pend_1 || tract_req_1);
+    wire [113:0] cand_bus_0  = has_pend_0 ? pend_bus[0][pend_rd[0]] : tract_req_bus_0;
+    wire [113:0] cand_bus_1  = has_pend_1 ? pend_bus[1][pend_rd[1]] : tract_req_bus_1;
+    wire         burst_done  = (t_state == ST_P0_9) || (t_state == ST_P1_11);
+    wire         can_launch  = (!new_rst0) && (!new_rst1) && (!both_rst) && ((t_state == ST_IDLE) || burst_done);
+    wire         do_launch   = can_launch && (avail_0 || avail_1);
+    wire         prefer_1    = burst_done && (sock_sel == 1'b0);
+    wire         launch_sock = prefer_1 ? (avail_1 ? 1'b1 : 1'b0)
+                                        : (avail_0 ? 1'b0 : 1'b1);
+    wire [113:0] launch_bus  = launch_sock ? cand_bus_1 : cand_bus_0;
+
+    wire         pop_0       = do_launch && (launch_sock == 1'b0);
+    wire         pop_1       = do_launch && (launch_sock == 1'b1);
+    wire         bypass_0    = pop_0 && !has_pend_0 && tract_req_0;
+    wire         bypass_1    = pop_1 && !has_pend_1 && tract_req_1;
+    wire         q_push_0    = (!tract_rst_0) && tract_req_0 && !bypass_0 && (pend_cnt[0] < 2'd2);
+    wire         q_push_1    = (!tract_rst_1) && tract_req_1 && !bypass_1 && (pend_cnt[1] < 2'd2);
+    wire         q_pop_0     = (!tract_rst_0) && pop_0 && has_pend_0;
+    wire         q_pop_1     = (!tract_rst_1) && pop_1 && has_pend_1;
 
     always @(posedge clk) begin
-        if (cold_reset || (SSI263_AP && reset)) begin
-            t_state          <= ST_INIT;
-            init_idx         <= 3'd0;
-            has_excitation   <= 1'b0;
-            app_phase        <= 1'b0;
-            app_output_open  <= 1'b1;
-            app_fric1        <= 1'b1;
-            app_fric2        <= 1'b0;
-            app_f1           <= 4'd0;
-            app_f2           <= 4'd0;
-            app_f2q          <= 4'd0;
-            app_f3           <= 4'd0;
-            app_f4           <= 4'd0;
-            app_voice_amp    <= 4'd0;
-            app_fric_amp     <= 4'd0;
-            app_filter_amp   <= 4'd0;
-            app_voice_drive  <= 24'sd0;
-            app_fric_drive   <= 24'sd0;
+        prev_rst0 <= tract_rst_0;
+        prev_rst1 <= tract_rst_1;
 
-            tr_phi0          <= 1'b0;
-            tr_phi1          <= 1'b0;
-            tr_old_f2q       <= 4'd0;
-            tr_old_fric      <= 24'sd0;
-            tr_old_voice     <= 24'sd0;
-            tr_old_f1        <= 24'sd0;
-            tr_delta         <= 24'sd0;
-            tr_edge_delta    <= 24'sd0;
+        // Per-socket state clear & 2-deep fall-through request FIFOs
+        if (tract_rst_0) begin
+            pend_cnt[0]       <= 2'd0;
+            pend_rd[0]        <= 1'b0;
+            pend_wr[0]        <= 1'b0;
+            m_voice[0]        <= 24'sd0;
+            m_fric1[0]        <= 24'sd0;
+            m_fric2_source[0] <= 24'sd0;
+            m_fric2_shape[0]  <= 24'sd0;
+            m_c143_plate[0]   <= 24'sd0;
+            m_c151_plate[0]   <= 24'sd0;
+            m_c150_delta[0]   <= 24'sd0;
+            m_c151_delta[0]   <= 25'sd0;
+            m_output[0]       <= 24'sd0;
+            f1_out[0] <= 24'sd0; f1_hist[0] <= 24'sd0; f1_fixed[0] <= 24'sd0;
+            f2_out[0] <= 24'sd0; f2_hist[0] <= 24'sd0; f2_fixed[0] <= 24'sd0;
+            f3_out[0] <= 24'sd0; f3_hist[0] <= 24'sd0; f3_fixed[0] <= 24'sd0;
+            f4_out[0] <= 24'sd0; f4_hist[0] <= 24'sd0; f4_fixed[0] <= 24'sd0;
+            f5_out[0] <= 24'sd0; f5_hist[0] <= 24'sd0; f5_fixed[0] <= 24'sd0;
+        end else begin
+            if (q_push_0) begin
+                pend_bus[0][pend_wr[0]] <= tract_req_bus_0;
+                pend_wr[0]              <= ~pend_wr[0];
+            end
+            if (q_pop_0)
+                pend_rd[0] <= ~pend_rd[0];
+            pend_cnt[0] <= pend_cnt[0] + (q_push_0 ? 2'd1 : 2'd0) - (q_pop_0 ? 2'd1 : 2'd0);
+        end
 
-            m_voice          <= 24'sd0;
-            m_fric1          <= 24'sd0;
-            m_fric2_source   <= 24'sd0;
-            m_fric2_shape    <= 24'sd0;
-            m_c143_plate     <= 24'sd0;
-            m_c151_plate     <= 24'sd0;
-            m_c150_delta     <= 24'sd0;
-            m_c151_delta     <= 25'sd0;
-            m_output         <= 24'sd0;
-            m_reconstruction <= 24'sd0;
+        if (tract_rst_1) begin
+            pend_cnt[1]       <= 2'd0;
+            pend_rd[1]        <= 1'b0;
+            pend_wr[1]        <= 1'b0;
+            m_voice[1]        <= 24'sd0;
+            m_fric1[1]        <= 24'sd0;
+            m_fric2_source[1] <= 24'sd0;
+            m_fric2_shape[1]  <= 24'sd0;
+            m_c143_plate[1]   <= 24'sd0;
+            m_c151_plate[1]   <= 24'sd0;
+            m_c150_delta[1]   <= 24'sd0;
+            m_c151_delta[1]   <= 25'sd0;
+            m_output[1]       <= 24'sd0;
+            f1_out[1] <= 24'sd0; f1_hist[1] <= 24'sd0; f1_fixed[1] <= 24'sd0;
+            f2_out[1] <= 24'sd0; f2_hist[1] <= 24'sd0; f2_fixed[1] <= 24'sd0;
+            f3_out[1] <= 24'sd0; f3_hist[1] <= 24'sd0; f3_fixed[1] <= 24'sd0;
+            f4_out[1] <= 24'sd0; f4_hist[1] <= 24'sd0; f4_fixed[1] <= 24'sd0;
+            f5_out[1] <= 24'sd0; f5_hist[1] <= 24'sd0; f5_fixed[1] <= 24'sd0;
+        end else begin
+            if (q_push_1) begin
+                pend_bus[1][pend_wr[1]] <= tract_req_bus_1;
+                pend_wr[1]              <= ~pend_wr[1];
+            end
+            if (q_pop_1)
+                pend_rd[1] <= ~pend_rd[1];
+            pend_cnt[1] <= pend_cnt[1] + (q_push_1 ? 2'd1 : 2'd0) - (q_pop_1 ? 2'd1 : 2'd0);
+        end
 
-            f1_out <= 24'sd0; f1_hist <= 24'sd0; f1_fixed <= 24'sd0;
-            f2_out <= 24'sd0; f2_hist <= 24'sd0; f2_fixed <= 24'sd0;
-            f3_out <= 24'sd0; f3_hist <= 24'sd0; f3_fixed <= 24'sd0;
-            f4_out <= 24'sd0; f4_hist <= 24'sd0; f4_fixed <= 24'sd0;
-            f5_out <= 24'sd0; f5_hist <= 24'sd0; f5_fixed <= 24'sd0;
+        // Shared FSM & 16-row M10K reset clear sweep
+        if (new_rst0 || new_rst1) begin
+            t_state  <= ST_INIT;
+            init_idx <= (new_rst0 || tract_rst_0) ? 4'd0  : 4'd8;
+            init_end <= (new_rst1 || tract_rst_1) ? 4'd15 : 4'd7;
+            if (both_rst) begin
+                sock_sel        <= 1'b0;
+                tr_phi0         <= 1'b0;
+                tr_phi1         <= 1'b0;
+                app_output_open <= 1'b1;
+                app_fric1       <= 1'b1;
+                app_fric2       <= 1'b0;
+                tr_old_f2q      <= 4'd0;
+                app_f1          <= 4'd0;
+                app_f2          <= 4'd0;
+                app_f2q         <= 4'd0;
+                app_f3          <= 4'd0;
+                app_f4          <= 4'd0;
+                app_voice_amp   <= 4'd0;
+                app_fric_amp    <= 4'd0;
+                app_filter_amp  <= 4'd0;
+                tr_old_fric     <= 24'sd0;
+                app_voice_drive <= 24'sd0;
+                app_fric_drive  <= 24'sd0;
+                tr_old_voice    <= 24'sd0;
+                tr_old_f1       <= 24'sd0;
+                tr_delta        <= 24'sd0;
+                tr_edge_delta   <= 24'sd0;
+            end
+        end else if (both_rst) begin
+            t_state <= ST_INIT;
+            if (init_idx != init_end)
+                init_idx <= init_idx + 4'd1;
+        end else if ((tract_rst_0 && sock_sel == 1'b0 && t_state != ST_INIT) ||
+                     (tract_rst_1 && sock_sel == 1'b1 && t_state != ST_INIT)) begin
+            t_state <= ST_IDLE;
         end else begin
             case (t_state)
                 ST_INIT: begin
-                    if (init_idx == 3'd7)
+                    if (init_idx == init_end)
                         t_state <= ST_IDLE;
                     else
-                        init_idx <= init_idx + 3'd1;
+                        init_idx <= init_idx + 4'd1;
                 end
 
-                ST_IDLE: begin
-                    if (tract_go) begin
-                        if (!has_excitation && ev_voice_drive == 24'sd0 && ev_fric_drive == 24'sd0) begin
-                            app_phase       <= ev_phase;
-                            app_output_open <= ev_output_open;
-                            app_fric1       <= ev_fric1;
-                            app_fric2       <= ev_fric2;
-                            app_f1          <= ev_f1;
-                            app_f2          <= ev_f2;
-                            app_f2q         <= ev_f2q;
-                            app_f3          <= ev_f3;
-                            app_f4          <= ev_f4;
-                            app_voice_amp   <= ev_voice_amp;
-                            app_fric_amp    <= ev_fric_amp;
-                            app_filter_amp  <= ev_filter_amp;
-                            app_voice_drive <= ev_voice_drive;
-                            app_fric_drive  <= ev_fric_drive;
-                        end else begin
-                            has_excitation <= 1'b1;
-                            if (!ev_changed) begin
-                                if (ev_output_open)
-                                    m_reconstruction <= m_output;
-                                app_output_open <= ev_output_open;
-                            end else begin
-                                tr_phi0       <= ev_phase_edge && !ev_phase;
-                                tr_phi1       <= ev_phase_edge &&  ev_phase;
-                                tr_old_f2q    <= app_f2q;
-                                tr_old_fric   <= app_fric_drive;
-
-                                app_phase       <= ev_phase;
-                                app_output_open <= ev_output_open;
-                                app_fric1       <= ev_fric1;
-                                app_fric2       <= ev_fric2;
-                                app_f1          <= ev_f1;
-                                app_f2          <= ev_f2;
-                                app_f2q         <= ev_f2q;
-                                app_f3          <= ev_f3;
-                                app_f4          <= ev_f4;
-                                app_voice_amp   <= ev_voice_amp;
-                                app_fric_amp    <= ev_fric_amp;
-                                app_filter_amp  <= ev_filter_amp;
-                                app_voice_drive <= ev_voice_drive;
-                                app_fric_drive  <= ev_fric_drive;
-
-                                if (!ev_phase) begin
-                                    m_voice  <= 24'sd0;
-                                    f1_fixed <= 24'sd0;
-                                    f3_fixed <= 24'sd0;
-                                    f5_fixed <= 24'sd0;
-                                    t_state  <= ST_P0_1;
-                                end else begin
-                                    m_fric1      <= 24'sd0;
-                                    f2_fixed     <= 24'sd0;
-                                    f4_fixed     <= 24'sd0;
-                                    if (ev_fric1)
-                                        m_c143_plate <= 24'sd0;
-                                    tr_old_voice <= m_voice;
-                                    t_state      <= ST_P1_1;
-                                end
-                            end
-                        end
-                    end
-                end
+                ST_IDLE: ;
 
                 // Phi0 Sequential Charge-Transfer Steps (9 ticks)
                 ST_P0_1: begin
                     if (tr_phi0) begin
-                        tr_delta       <= div_q;
-                        m_fric2_source <= acc_sat;
+                        tr_delta                 <= div_q;
+                        m_fric2_source[sock_sel] <= acc_sat;
                     end
                     t_state <= ST_P0_2;
                 end
                 ST_P0_2: begin
                     if (tr_phi0)
-                        m_fric2_shape <= acc_sat;
+                        m_fric2_shape[sock_sel] <= acc_sat;
                     t_state <= ST_P0_3;
                 end
                 ST_P0_3: begin
-                    tr_edge_delta  <= div_q;
-                    m_fric2_source <= acc_sat;
-                    m_c150_delta   <= 24'sd0;
-                    m_c151_delta   <= 25'sd0;
-                    t_state        <= ST_P0_4;
+                    tr_edge_delta            <= div_q;
+                    m_fric2_source[sock_sel] <= acc_sat;
+                    m_c150_delta[sock_sel]   <= 24'sd0;
+                    m_c151_delta[sock_sel]   <= 25'sd0;
+                    t_state                  <= ST_P0_4;
                 end
                 ST_P0_4: begin
-                    m_fric2_shape <= acc_sat;
+                    m_fric2_shape[sock_sel] <= acc_sat;
                     if (app_fric2)
-                        m_c151_plate <= m_fric2_source;
+                        m_c151_plate[sock_sel] <= cur_fric2_source;
                     t_state <= ST_P0_5;
                 end
                 ST_P0_5: begin
-                    m_fric1 <= acc_sat;
-                    t_state <= ST_P0_6;
+                    m_fric1[sock_sel] <= acc_sat;
+                    t_state           <= ST_P0_6;
                 end
                 ST_P0_6: begin
                     if (tr_phi0 || (f2q_new_mask != 4'h0))
-                        f2_hist <= div_q;
+                        f2_hist[sock_sel] <= div_q;
                     t_state <= ST_P0_7;
                 end
                 ST_P0_7: begin
-                    f2_out   <= acc_sat;
-                    f2_fixed <= f2_hist;
+                    f2_out[sock_sel]   <= acc_sat;
+                    f2_fixed[sock_sel] <= cur_f2_hist;
                     if (app_fric1)
-                        m_c143_plate <= m_fric1;
-                    t_state  <= ST_P0_8;
+                        m_c143_plate[sock_sel] <= cur_fric1;
+                    t_state <= ST_P0_8;
                 end
                 ST_P0_8: begin
                     if (tr_phi0)
-                        f4_hist <= div_q;
+                        f4_hist[sock_sel] <= div_q;
                     t_state <= ST_P0_9;
                 end
                 ST_P0_9: begin
-                    f4_out   <= acc_sat;
-                    f4_fixed <= f4_hist;
-                    if (app_output_open)
-                        m_reconstruction <= m_output;
-                    t_state  <= ST_IDLE;
+                    f4_out[sock_sel]   <= acc_sat;
+                    f4_fixed[sock_sel] <= cur_f4_hist;
+                    t_state            <= ST_IDLE;
                 end
 
                 // Phi1 Sequential Charge-Transfer Steps (11 ticks)
                 ST_P1_1: begin
                     if (tr_phi1)
-                        m_fric2_shape <= acc_sat;
+                        m_fric2_shape[sock_sel] <= acc_sat;
                     t_state <= ST_P1_2;
                 end
                 ST_P1_2: begin
-                    tr_edge_delta  <= div_q;
-                    m_fric2_source <= acc_sat;
-                    m_c150_delta   <= div_q;
-                    t_state        <= ST_P1_3;
+                    tr_edge_delta            <= div_q;
+                    m_fric2_source[sock_sel] <= acc_sat;
+                    m_c150_delta[sock_sel]   <= div_q;
+                    t_state                  <= ST_P1_3;
                 end
                 ST_P1_3: begin
-                    m_fric2_shape <= acc_sat;
-                    m_c151_delta  <= app_fric2 ? sub1_25 : 25'sd0;
+                    m_fric2_shape[sock_sel] <= acc_sat;
+                    m_c151_delta[sock_sel]  <= app_fric2 ? sub1_25 : 25'sd0;
                     if (app_fric2)
-                        m_c151_plate <= m_fric2_source;
+                        m_c151_plate[sock_sel] <= cur_fric2_source;
                     t_state <= ST_P1_4;
                 end
                 ST_P1_4: begin
-                    m_voice <= acc_sat;
-                    t_state <= ST_P1_5;
+                    m_voice[sock_sel] <= acc_sat;
+                    t_state           <= ST_P1_5;
                 end
                 ST_P1_5: begin
-                    f1_hist   <= tr_phi1 ? div_q : acc_sat;
-                    tr_old_f1 <= f1_out;
-                    t_state   <= ST_P1_6;
+                    f1_hist[sock_sel] <= tr_phi1 ? div_q : acc_sat;
+                    tr_old_f1         <= cur_f1_out;
+                    t_state           <= ST_P1_6;
                 end
                 ST_P1_6: begin
-                    f1_out   <= acc_sat;
-                    f1_fixed <= f1_hist;
-                    t_state  <= ST_P1_7;
+                    f1_out[sock_sel]   <= acc_sat;
+                    f1_fixed[sock_sel] <= cur_f1_hist;
+                    t_state            <= ST_P1_7;
                 end
                 ST_P1_7: begin
-                    f3_hist <= tr_phi1 ? div_q : acc_sat;
-                    t_state <= ST_P1_8;
+                    f3_hist[sock_sel] <= tr_phi1 ? div_q : acc_sat;
+                    t_state           <= ST_P1_8;
                 end
                 ST_P1_8: begin
-                    f3_out   <= acc_sat;
-                    f3_fixed <= f3_hist;
-                    t_state  <= ST_P1_9;
+                    f3_out[sock_sel]   <= acc_sat;
+                    f3_fixed[sock_sel] <= cur_f3_hist;
+                    t_state            <= ST_P1_9;
                 end
                 ST_P1_9: begin
-                    f5_hist <= tr_phi1 ? div_q : acc_sat;
-                    t_state <= ST_P1_10;
+                    f5_hist[sock_sel] <= tr_phi1 ? div_q : acc_sat;
+                    t_state           <= ST_P1_10;
                 end
                 ST_P1_10: begin
-                    f5_out   <= acc_sat;
-                    f5_fixed <= f5_hist;
-                    t_state  <= ST_P1_11;
+                    f5_out[sock_sel]   <= acc_sat;
+                    f5_fixed[sock_sel] <= cur_f5_hist;
+                    t_state            <= ST_P1_11;
                 end
                 ST_P1_11: begin
-                    m_output <= tr_phi1 ? div_q : acc_sat;
-                    if (app_output_open)
-                        m_reconstruction <= tr_phi1 ? div_q : acc_sat;
-                    t_state <= ST_IDLE;
+                    m_output[sock_sel] <= tr_phi1 ? div_q : acc_sat;
+                    t_state            <= ST_IDLE;
                 end
 
                 default: t_state <= ST_IDLE;
             endcase
+
+            if (do_launch) begin
+                sock_sel        <= launch_sock;
+                tr_phi0         <= launch_bus[113];
+                tr_phi1         <= launch_bus[112];
+                app_output_open <= launch_bus[110];
+                app_fric1       <= launch_bus[109];
+                app_fric2       <= launch_bus[108];
+                tr_old_f2q      <= launch_bus[107:104];
+                app_f1          <= launch_bus[103:100];
+                app_f2          <= launch_bus[99:96];
+                app_f2q         <= launch_bus[95:92];
+                app_f3          <= launch_bus[91:88];
+                app_f4          <= launch_bus[87:84];
+                app_voice_amp   <= launch_bus[83:80];
+                app_fric_amp    <= launch_bus[79:76];
+                app_filter_amp  <= launch_bus[75:72];
+                tr_old_fric     <= $signed(launch_bus[71:48]);
+                app_voice_drive <= $signed(launch_bus[47:24]);
+                app_fric_drive  <= $signed(launch_bus[23:0]);
+
+                if (!launch_bus[111]) begin
+                    m_voice[launch_sock]  <= 24'sd0;
+                    f1_fixed[launch_sock] <= 24'sd0;
+                    f3_fixed[launch_sock] <= 24'sd0;
+                    f5_fixed[launch_sock] <= 24'sd0;
+                    t_state               <= ST_P0_1;
+                end else begin
+                    m_fric1[launch_sock]  <= 24'sd0;
+                    f2_fixed[launch_sock] <= 24'sd0;
+                    f4_fixed[launch_sock] <= 24'sd0;
+                    if (launch_bus[109])
+                        m_c143_plate[launch_sock] <= 24'sd0;
+                    tr_old_voice          <= m_voice[launch_sock];
+                    t_state               <= ST_P1_1;
+                end
+            end
         end
     end
-
-    wire signed [31:0] scaled_out  = m_reconstruction * OUTPUT_GAIN;
-    wire signed [30:0] shifted_out = scaled_out[31:1];
-    assign audio_out = (shifted_out > 31'sd32767)  ? 16'sh7FFF :
-                       (shifted_out < -31'sd32768) ? 16'sh8000 : shifted_out[15:0];
 
 endmodule
 /* verilator lint_on UNUSEDSIGNAL */

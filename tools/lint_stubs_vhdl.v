@@ -19,40 +19,6 @@ module dpram #(parameter addr_width_g = 8, data_width_g = 8) (
   assign q_b = {data_width_g{1'b0}};
 endmodule
 
-module hdd (
-  input  wire        CLK_14M,
-  input  wire        IO_SELECT,
-  input  wire        DEVICE_SELECT,
-  input  wire        RESET,
-  input  wire [15:0] A,
-  input  wire        RD,
-  input  wire [7:0]  D_IN,
-  output wire [7:0]  D_OUT,
-  output wire [15:0] sector,
-  output wire        hdd_read,
-  output wire        hdd_write,
-  input  wire        hdd_mounted,
-  input  wire        hdd_protect,
-  input  wire [8:0]  ram_addr,
-  input  wire [7:0]  ram_di,
-  output wire [7:0]  ram_do,
-  input  wire        ram_we
-);
-  assign D_OUT = 8'd0;
-  assign sector = 16'd0;
-  assign hdd_read = 1'b0;
-  assign hdd_write = 1'b0;
-  assign ram_do = 8'd0;
-endmodule
-
-module hdd_rom (
-  input  wire [7:0] addr,
-  input  wire       clk,
-  output wire [7:0] dout
-);
-  assign dout = 8'd0;
-endmodule
-
 module ssc_rom (
   input  wire       clk,
   input  wire [10:0] addr,

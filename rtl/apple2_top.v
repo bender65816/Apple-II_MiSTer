@@ -149,7 +149,9 @@ module apple2_top (
     sndcard_slot5,
     sndcard_vol,
     saturn_5_inslot,
-    softcard_4_inslot
+    softcard_4_inslot,
+    font_b_addr,
+    font_b_dout
 );
     input         CLK_14M;
     input         CLK_50M;
@@ -268,6 +270,8 @@ module apple2_top (
     // WOZ drive sound taps: one-cycle pulses from the flux drives
     // (same 14 MHz domain, no CDC); motor taps mirror the nib-era
     // D*_MOTOR_ON semantics the sound engine was tuned with.
+    wire w_d1_step, w_d2_step, w_d1_trk0, w_d2_trk0, w_d1_io, w_d2_io;
+    wire w_d1_motor, w_d2_motor;
     assign D1_MOTOR_ON        = w_d1_motor;
     assign D2_MOTOR_ON        = w_d2_motor;
     assign D1_IO_ACTIVE       = w_d1_io;
@@ -318,6 +322,8 @@ module apple2_top (
     input  [1:0]  sndcard_vol;
     input         saturn_5_inslot;
     input         softcard_4_inslot; // Microsoft Z80 Softcard (slot 4)
+    input  [12:0] font_b_addr;
+    output [7:0]  font_b_dout;
 
     wire          CLK_2M;
     reg           CLK_2M_D;
@@ -333,8 +339,7 @@ module apple2_top (
     wire [7:0]    DISK_DO;
     wire [7:0]    HDD_DO;
     wire [7:0]    phasor_do;
-    wire [7:0]    MOUSE_4_DO;
-    wire [7:0]    MOUSE_5_DO;
+    wire [7:0]    MOUSE_DO;
     wire [7:0]    CLOCK_DO;
     wire [7:0]    SSC_DO;
     wire [7:0]    video_dl;
@@ -343,10 +348,8 @@ module apple2_top (
     wire          cpu_we;
     wire          phasor_irq;
     wire          phasor_oe;
-    wire          mouse_4_irq_n;
-    wire          mouse_5_irq_n;
-    wire          MOUSE_4_OE;
-    wire          MOUSE_5_OE;
+    wire          mouse_irq_n;
+    wire          MOUSE_OE;
     wire          CLOCK_OE;
     wire          ssc_irq_n;
 
@@ -415,8 +418,14 @@ module apple2_top (
     reg  [8:0]  spk_sum = 9'd0;
     reg  [9:0]  spk_avg = 10'd0;
     wire [8:0]  spk_sum_now = spk_sum + {8'b0, spk_bit};
-    wire [17:0] spk_prod = {spk_sum_now, 9'b0};      // *512, max 152576 < 2^18
-    wire [17:0] spk_div  = spk_prod / 18'd298;        // max 512
+    // Exact reciprocal for floor((s * 512) / 298) across s in 0..298: (s * 56300) >> 15
+    wire [24:0] spk_scaled  = ({spk_sum_now, 16'b0})
+                            - ({3'b0, spk_sum_now, 13'b0})
+                            - ({6'b0, spk_sum_now, 10'b0})
+                            - ({12'b0, spk_sum_now, 4'b0})
+                            - ({14'b0, spk_sum_now, 2'b0});
+    wire [9:0]  spk_div     = spk_scaled[24:15];
+    wire        _spk_unused = &{1'b0, spk_scaled[14:0]};
 
     reg           joyx;
     reg           joyy;
@@ -504,8 +513,7 @@ module apple2_top (
     assign ram_di = (reset_cold == 1'b0) ? D : 8'b00000000;
 
     assign PD = (phasor_oe == 1'b1) ? phasor_do :
-                (MOUSE_4_OE == 1'b1) ? MOUSE_4_DO :
-                (MOUSE_5_OE == 1'b1) ? MOUSE_5_DO :
+                (MOUSE_OE == 1'b1) ? MOUSE_DO :
                 (CLOCK_OE == 1'b1) ? CLOCK_DO :
                 (IO_SELECT[7] == 1'b1 | DEVICE_SELECT[7] == 1'b1) ? HDD_DO :
                 (IO_SELECT[2] == 1'b1 | DEVICE_SELECT[2] == 1'b1 | SSC_ROM_EN == 1'b1) ? SSC_DO :
@@ -553,7 +561,7 @@ module apple2_top (
         .aux(ram_aux),
         .PD(PD),
         .CPU_WE(cpu_we),
-        .IRQ_n(~phasor_irq & ssc_irq_n & mouse_4_irq_n & mouse_5_irq_n),
+        .IRQ_n(~phasor_irq & ssc_irq_n & mouse_irq_n),
         .NMI_n(1'b1),
         .ram_we(we_ram),
         .VIDEO(VIDEO),
@@ -601,7 +609,9 @@ module apple2_top (
         .Z80_WE(z80_mem_we),
         .CPU_DI(z80_DI),
         .VIDEO_DL_OUT(video_dl),
-        .CPU_PHI0_END(cpu_phi0_end)
+        .CPU_PHI0_END(cpu_phi0_end),
+        .FONT_B_ADDR(font_b_addr),
+        .FONT_B_DOUT(font_b_dout)
     );
 
     assign ss_rdata = (ss_addr == 10'd8) ?
@@ -714,11 +724,10 @@ module apple2_top (
     assign DISK_ACT = ~(D1_ACTIVE | D2_ACTIVE);
 
     // WOZ Disk II slot controller (rtl/woz/disk_ii_woz.sv)
-    wire clk_14m_disk = CLK_14M & machine_ce & ~cpu_stall;
-    wire w_d1_step, w_d2_step, w_d1_trk0, w_d2_trk0, w_d1_io, w_d2_io;
-    wire w_d1_motor, w_d2_motor;
+    wire disk_ce = machine_ce & ~cpu_stall;
     disk_ii_woz disk(
-        .CLK_14M(clk_14m_disk),
+        .CLK_14M(CLK_14M),
+        .DISK_CE(disk_ce),
         .RESET(reset),
         .DD_RESET(reset_cold),
         .PHASE_ZERO(PHASE_ZERO),
@@ -761,6 +770,20 @@ module apple2_top (
         .IMG_SIZE(IMG_SIZE)
     );
 
+    wire snd_cold_rst = reset_cold | soft_reset;
+    reg  q3_d;
+    initial q3_d = 1'b0;
+    always @(posedge CLK_14M) begin
+        if (machine_ce)
+            q3_d <= CLK_2M;
+    end
+
+    wire snd_ph0_en    = machine_ce & ~cpu_stall & cpu_phi0_end;
+    wire snd_q3_en     = machine_ce & ~cpu_stall & (~q3_d & CLK_2M);
+    wire z80_bus_valid = ~z80_mreq_n & z80_rfsh_n;
+    wire snd_bus_qual  = ~zsel | z80_bus_valid;
+    wire snd_bus_ce    = snd_ph0_en & (zsel ? z80_bus_valid : ~CPU_WAIT);
+
 // HDD presence: the full build and SIM_FAST_HDD keep it; plain SIM_FAST stubs slot 7.
 `ifdef SIM_FAST
   `ifdef SIM_FAST_HDD
@@ -772,6 +795,7 @@ module apple2_top (
 `ifdef __HDD_PRESENT
     hdd hdd(
         .CLK_14M(CLK_14M),
+        .BUS_CE(snd_bus_ce),
         .IO_SELECT(IO_SELECT[7]),
         .DEVICE_SELECT(DEVICE_SELECT[7]),
         .RESET(reset),
@@ -796,20 +820,6 @@ module apple2_top (
     assign HDD_READ   = 1'b0;
     assign HDD_WRITE  = 1'b0;
 `endif
-
-    wire snd_cold_rst = reset_cold | soft_reset;
-    reg  q3_d;
-    initial q3_d = 1'b0;
-    always @(posedge CLK_14M) begin
-        if (machine_ce)
-            q3_d <= CLK_2M;
-    end
-
-    wire snd_ph0_en    = machine_ce & ~cpu_stall & cpu_phi0_end;
-    wire snd_q3_en     = machine_ce & ~cpu_stall & (~q3_d & CLK_2M);
-    wire z80_bus_valid = ~z80_mreq_n & z80_rfsh_n;
-    wire snd_bus_qual  = ~zsel | z80_bus_valid;
-    wire snd_bus_ce    = snd_ph0_en & (zsel ? z80_bus_valid : ~CPU_WAIT);
 
     wire snd_en     = (sndcard_mode != 2'd0);
     wire snd_in_s4  = snd_en & ~sndcard_slot5;
@@ -875,6 +885,7 @@ module apple2_top (
         .CLK_14M(CLK_14M),
         .CLK_2M(CLK_2M),
         .PH_2(PHASE_ZERO),
+        .BUS_CE(snd_bus_ce),
         .IO_SELECT_N(~IO_SELECT[2]),
         .DEVICE_SELECT_N(~DEVICE_SELECT[2]),
         .IO_STROBE_N(~IO_STROBE),
@@ -894,54 +905,45 @@ module apple2_top (
     );
 `endif
 
-`ifdef SIM_FAST
-    // SIM_FAST / DEBUG_NO_CARDS: no mouse in slot 4
-    assign MOUSE_4_DO    = 8'b0;
-    assign MOUSE_4_OE    = 1'b0;
-    assign mouse_4_irq_n = 1'b1;
-`else
-    applemouse mouse_4(
-        .CLK_14M(CLK_14M),
-        .CLK_2M(CLK_2M),
-        .PHASE_ZERO(PHASE_ZERO),
-        .IO_SELECT(IO_SELECT[4] & mouse_4_inslot),
-        .IO_STROBE(IO_STROBE),
-        .DEVICE_SELECT(DEVICE_SELECT[4] & mouse_4_inslot),
-        .RESET(reset),
-        .A(ADDR),
-        .RNW(~cpu_we),
-        .D_IN(D),
-        .D_OUT(MOUSE_4_DO),
-        .OE(MOUSE_4_OE),
-        .IRQ_N(mouse_4_irq_n),
-        .STROBE(mouse_strobe),
-        .X(mouse_x),
-        .Y(mouse_y),
-        .SCALE(2'b00),
-        .BUTTON(mouse_button)
-    );
-`endif
+    wire mouse_en    = mouse_4_inslot | mouse_5_inslot;
+    wire mouse_slot5 = ~mouse_4_inslot & mouse_5_inslot;
 
 `ifdef SIM_FAST
-    // SIM_FAST / DEBUG_NO_CARDS: no mouse in slot 5
-    assign MOUSE_5_DO    = 8'b0;
-    assign MOUSE_5_OE    = 1'b0;
-    assign mouse_5_irq_n = 1'b1;
+    wire _sim_fast_mouse_unused = &{1'b0, mouse_en, mouse_slot5};
+    assign MOUSE_DO    = 8'b0;
+    assign MOUSE_OE    = 1'b0;
+    assign mouse_irq_n = 1'b1;
 `else
-    applemouse mouse_5(
+    reg prev_mouse_en;
+    reg prev_mouse_slot5;
+    initial begin
+        prev_mouse_en    = 1'b0;
+        prev_mouse_slot5 = 1'b0;
+    end
+    always @(posedge CLK_14M) begin
+        prev_mouse_en    <= mouse_en;
+        prev_mouse_slot5 <= mouse_slot5;
+    end
+
+    wire mouse_cfg_rst = (mouse_en != prev_mouse_en) | (mouse_slot5 != prev_mouse_slot5);
+    wire mouse_io_sel  = mouse_en & (mouse_slot5 ? IO_SELECT[5]     : IO_SELECT[4])     & snd_bus_qual;
+    wire mouse_dev_sel = mouse_en & (mouse_slot5 ? DEVICE_SELECT[5] : DEVICE_SELECT[4]) & snd_bus_qual;
+
+    applemouse mouse_inst(
         .CLK_14M(CLK_14M),
         .CLK_2M(CLK_2M),
         .PHASE_ZERO(PHASE_ZERO),
-        .IO_SELECT(IO_SELECT[5] & mouse_5_inslot),
+        .BUS_CE(snd_bus_ce),
+        .IO_SELECT(mouse_io_sel),
         .IO_STROBE(IO_STROBE),
-        .DEVICE_SELECT(DEVICE_SELECT[5] & mouse_5_inslot),
-        .RESET(reset),
+        .DEVICE_SELECT(mouse_dev_sel),
+        .RESET(reset | ~mouse_en | mouse_cfg_rst),
         .A(ADDR),
         .RNW(~cpu_we),
         .D_IN(D),
-        .D_OUT(MOUSE_5_DO),
-        .OE(MOUSE_5_OE),
-        .IRQ_N(mouse_5_irq_n),
+        .D_OUT(MOUSE_DO),
+        .OE(MOUSE_OE),
+        .IRQ_N(mouse_irq_n),
         .STROBE(mouse_strobe),
         .X(mouse_x),
         .Y(mouse_y),

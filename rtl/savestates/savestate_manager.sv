@@ -38,7 +38,7 @@ module savestate_manager (
 );
   localparam [31:0] MAGIC = 32'h41324C31;
   localparam [15:0] USED_WORDS = 16'd16416;        // 64-bit slot words 0..16415
-  localparam [31:0] SS_SIZE_DWORDS = 32'd32832;    // payload in 32-bit units = 2 * USED_WORDS
+  localparam [31:0] SS_SIZE_DWORDS = {15'd0, USED_WORDS, 1'b0}; // payload in 32-bit units = 2 * USED_WORDS
   localparam [7:0]  SS_VERSION = 8'd1;
 
   localparam [4:0] IDLE              = 5'd0;
@@ -70,9 +70,9 @@ module savestate_manager (
   reg [2:0] byte_lane;
   reg [63:0] pack_word;
   reg [63:0] load_word;
-  reg [63:0] header0_read;
+  reg [31:0] header0_size;
   reg [31:0] ss_counter;
-  reg [63:0] register_shadow [0:10];
+  (* ramstyle = "MLAB, no_rw_check" *) reg [63:0] register_shadow [0:10];
 
   assign stall = busy;
   assign machine_ce = (state == IDLE) || (state == FREEZE);
@@ -160,7 +160,7 @@ module savestate_manager (
       byte_lane <= 3'd0;
       pack_word <= 64'd0;
       load_word <= 64'd0;
-      header0_read <= 64'd0;
+      header0_size <= 32'd0;
       ss_counter <= 32'd1;
     end else begin
       case (state)
@@ -248,7 +248,7 @@ module savestate_manager (
         end
         LOAD_HEADER0: begin
           if (slot_ready) begin
-            header0_read <= slot_rdata;
+            header0_size <= slot_rdata[63:32];
             state <= LOAD_HEADER1;
           end
         end
@@ -269,10 +269,10 @@ module savestate_manager (
             end else if (slot_rdata[0] != locked_cpu_type) begin
               fail_code <= 2'd3;
               state <= FAIL;
-            end else if (header0_read[63:32] == 32'd0) begin
+            end else if (header0_size == 32'd0) begin
               fail_code <= 2'd2;
               state <= FAIL;
-            end else if (header0_read[63:32] > SS_SIZE_DWORDS) begin
+            end else if (header0_size > SS_SIZE_DWORDS) begin
               fail_code <= 2'd2;
               state <= FAIL;
             end else begin

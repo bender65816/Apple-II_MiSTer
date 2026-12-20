@@ -16,6 +16,7 @@
     Version: 1.0
     Date: 18-12-2024 */
 
+/* verilator lint_off UNUSEDPARAM */
 // Control signals
 localparam [3:0] // ALU
          ADD_ALU = 4'd1,
@@ -112,3 +113,4 @@ localparam IVRD_SEQA            = 12'h820;
 localparam PSH16_SEQA           = 12'h4B0;
 localparam PSH8_SEQA            = 12'h3B0;
 localparam RTI8_SEQA            = 12'h7B0;
+/* verilator lint_on UNUSEDPARAM */

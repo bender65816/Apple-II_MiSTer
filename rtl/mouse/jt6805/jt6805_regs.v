@@ -20,7 +20,7 @@ module jt6805_regs(
     input             rst,
     input             clk,
     input             cen,
-    output reg [12:0] md,
+    output     [ 7:0] md,
     // interrupts
     input      [ 2:0] iv,
     input             irq,
@@ -31,7 +31,6 @@ module jt6805_regs(
     input             inc_pc,
     input             md_shift,
     input             op0inv,
-    input             wr,
     input      [ 1:0] brt_sel,
     input      [ 1:0] ea_sel,
     input      [ 1:0] opnd_sel,
@@ -43,7 +42,7 @@ module jt6805_regs(
     input             rslt_h,
     input      [ 2:0] rslt_cc,
     output reg [12:0] op0, op1,
-    output reg        h,c,i,
+    output reg        c,i,
     // external bus
     input      [ 7:0] din,
     output reg [12:0] addr, // always valid
@@ -54,9 +53,11 @@ module jt6805_regs(
 
 reg  [ 7:0] a, x;
 reg  [ 5:0] s;
-reg  [12:0] rmux, ea, pc;
-reg         n,z; // other condition codes
+reg  [12:0] rmux, ea, pc, md_full;
+reg         h,n,z; // other condition codes
 reg         brok;
+
+assign md = md_full[7:0];
 
 `ifdef SIMULATION
 wire [4:0] cc = {h,i,n,z,c};
@@ -73,33 +74,33 @@ always @* begin
          ONE_RMUX: rmux = 13'd1;
         ZERO_RMUX: rmux = 13'd0;
           IV_RMUX: rmux = {9'h1ff,iv,1'b0};
-          default: rmux = md;
+          default: rmux = md_full;
     endcase
     case( ea_sel )
         S_EA: addr = { 7'd1, s };
         M_EA: addr = ea;
         default: addr = pc;
     endcase
-    dout = md_shift ? {3'd0,md[12:8]} : md[7:0];
+    dout = md_shift ? {3'd0,md_full[12:8]} : md_full[7:0];
 end
 
-always @( posedge clk, posedge rst ) begin
+always @( posedge clk ) begin
     if( rst ) begin
         a   <= 0;
         x   <= 0;
         s   <= 6'h3f;
         op0 <= 0;
         op1 <= 0;
-        md  <= 0;
+        md_full <= 0;
         ea  <= 0;
         {h,n,z,c} <= 0;
         i    <= 1;
     end else if( cen ) begin
         if( fetch  ) begin
-            md[ 7:0] <= din;
-            md[12:8] <= md_shift ? md[4:0] : 5'd0;
+            md_full[ 7:0] <= din;
+            md_full[12:8] <= md_shift ? md_full[4:0] : 5'd0;
         end
-        if( branch ) md[12:8] <= {5{md[7]}}; // sign extension for BR instructions
+        if( branch ) md_full[12:8] <= {5{md_full[7]}}; // sign extension for BR instructions
         case( opnd_sel )
             LD0_OPND: op0 <= {13{op0inv}} ^ rmux;
             LD1_OPND: op1 <= rmux;
@@ -122,7 +123,7 @@ always @( posedge clk, posedge rst ) begin
               A_LD:     a <= rslt[7:0];
               X_LD:     x <= rslt[7:0];
               S_LD:     s <= rslt[5:0];
-             MD_LD:    md <= rslt;
+             MD_LD:    md_full <= rslt;
              EA_LD:    ea <= rslt;
              CC_LD:    {h,i,n,z,c} <= rslt[4:0];
              PC_LD: if( (brok && branch) || (!branch && brt_sel==0) || (brt_sel==CLR_BRT && !c) || (brt_sel==SET_BRT && c))
@@ -133,7 +134,7 @@ always @( posedge clk, posedge rst ) begin
     end
 end
 
-always @(posedge clk, posedge rst) begin
+always @(posedge clk) begin
     if( rst ) begin
         brok <= 0;
     end else if(cen) begin

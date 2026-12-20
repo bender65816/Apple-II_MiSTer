@@ -41,7 +41,9 @@ input wire [9:0]  ss_addr,
 input wire [63:0] ss_wdata,
 input wire        ss_wren,
 input wire        machine_ce,
-output wire [63:0] ss_rdata
+output wire [63:0] ss_rdata,
+input wire [12:0] font_b_addr,
+output wire [7:0] font_b_dout
 );
 
 // IIe signals
@@ -66,23 +68,88 @@ wire [12:0] video_rom_input_addr;
   assign video_rom_input_addr = ioctl_wr ? ioctl_addr[12:0]
                                          : {ROMSWITCH, video_rom_addr};
 
-  // Writable video ROM (spram equivalent; Quartus uses
-  // "rtl/roms/video2.mif", the same content is provided here as
-  // "rtl/roms/video2.hex"). Synchronous read; on a write the new data
-  // appears on the output (spram NEW_DATA behavior).
+  // True-dual-port M10K video/character ROM (8 M10Ks total: Port A video
+  // scanout + ioctl load; Port B synchronous font lookup).
+  wire [7:0] video_rom_raw;
+  reg        video_rom_bypass;
+  reg  [7:0] video_rom_bypass_d;
+  initial begin
+    video_rom_bypass   = 1'b0;
+    video_rom_bypass_d = 8'h00;
+  end
+
+  always @(posedge CLK_14M) begin
+    video_rom_bypass   <= machine_ce && ioctl_wr;
+    video_rom_bypass_d <= ioctl_data;
+  end
+
+`ifdef VERILATOR
   reg [7:0] video_rom [0:8191];
-  reg [7:0] video_rom_q;
+  reg [7:0] video_rom_raw_r;
+  reg [7:0] font_b_dout_r;
   initial $readmemh("rtl/roms/video2.hex", video_rom);
 
   always @(posedge CLK_14M) begin
     if (machine_ce && ioctl_wr)
       video_rom[video_rom_input_addr] <= ioctl_data;
-
-    video_rom_q <= (machine_ce && ioctl_wr) ? ioctl_data
-                                             : video_rom[video_rom_input_addr];
+    video_rom_raw_r <= video_rom[video_rom_input_addr];
+    font_b_dout_r   <= video_rom[font_b_addr];
   end
+  assign video_rom_raw = video_rom_raw_r;
+  assign font_b_dout   = font_b_dout_r;
+`else
+  altsyncram #(
+    .operation_mode("BIDIR_DUAL_PORT"),
+    .width_a(8),
+    .widthad_a(13),
+    .numwords_a(8192),
+    .width_b(8),
+    .widthad_b(13),
+    .numwords_b(8192),
+    .lpm_type("altsyncram"),
+    .width_byteena_a(1),
+    .width_byteena_b(1),
+    .outdata_reg_a("UNREGISTERED"),
+    .outdata_reg_b("UNREGISTERED"),
+    .outdata_aclr_a("NONE"),
+    .outdata_aclr_b("NONE"),
+    .address_reg_b("CLOCK0"),
+    .indata_reg_b("CLOCK0"),
+    .wrcontrol_wraddress_reg_b("CLOCK0"),
+    .init_file("rtl/roms/video2.mif"),
+    .intended_device_family("Cyclone V"),
+    .ram_block_type("M10K"),
+    .read_during_write_mode_mixed_ports("DONT_CARE"),
+    .read_during_write_mode_port_a("NEW_DATA_NO_NBE_READ"),
+    .read_during_write_mode_port_b("NEW_DATA_NO_NBE_READ")
+  ) video_rom_inst (
+    .clock0(CLK_14M),
+    .wren_a(machine_ce && ioctl_wr),
+    .address_a(video_rom_input_addr),
+    .data_a(ioctl_data),
+    .q_a(video_rom_raw),
+    .wren_b(1'b0),
+    .address_b(font_b_addr),
+    .data_b(8'h00),
+    .q_b(font_b_dout),
+    .aclr0(1'b0),
+    .aclr1(1'b0),
+    .addressstall_a(1'b0),
+    .addressstall_b(1'b0),
+    .byteena_a(1'b1),
+    .byteena_b(1'b1),
+    .clock1(1'b1),
+    .clocken0(1'b1),
+    .clocken1(1'b1),
+    .clocken2(1'b1),
+    .clocken3(1'b1),
+    .eccstatus(),
+    .rden_a(1'b1),
+    .rden_b(1'b1)
+  );
+`endif
 
-  assign video_rom_out = video_rom_q;
+  assign video_rom_out = video_rom_bypass ? video_rom_bypass_d : video_rom_raw;
 
   always @(posedge CLK_14M) begin
     if (ss_wren && (ss_addr == 10'd7)) begin
@@ -108,5 +175,7 @@ wire [12:0] video_rom_input_addr;
   assign VIDEO = ~video_shiftreg[0];
   assign ss_rdata = (ss_addr == 10'd7) ?
                     {48'd0, video_shiftreg, 8'd0} : 64'd0;
+
+  wire _unused_ok = &{1'b0, ioctl_addr[24:13], ss_wdata[63:16], ss_wdata[7:0]};
 
 endmodule

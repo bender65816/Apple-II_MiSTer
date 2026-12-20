@@ -46,419 +46,278 @@
 // CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
-//
-// Please report bugs to the author, but before you do so, please
-// make sure that this is not a derivative work and that
-// you have the latest version of this file.
-//
-// The latest version of this file can be found at:
-//      http://groups.yahoo.com/group/CoCo3FPGA
-//
-// File history :
-//
-//  1.0		Full release
-//
-////////////////////////////////////////////////////////////////////////////////
-// Gary Becker
-// gary_L_becker@yahoo.com
 ////////////////////////////////////////////////////////////////////////////////
 
+// MOS / Rockwell R6551 ACIA running synchronously on CLK_14M (14.31818 MHz)
+// with a 24-bit NCO generating the 1.8432 MHz crystal enable (xtal_ce) and
+// BUS_CE qualifying CPU register writes and read side-effects once per cycle.
+
+/* verilator lint_off DECLFILENAME */
 module glb6551(
-RESET_N,
-RX_CLK,
-RX_CLK_IN,
-XTAL_CLK_IN,
-PH_2,
-DI,
-DO,
-IRQ,
-CS,
-RW_N,
-RS,
-TXDATA_OUT,
-RXDATA_IN,
-RTS,
-CTS,
-DCD,
-DTR,
-DSR
+	input        CLK_14M,
+	input        RESET_N,
+	input        BUS_CE,
+	input  [7:0] DI,
+	output [7:0] DO,
+	output       IRQ,
+	input  [1:0] CS,
+	input        RW_N,
+	input  [1:0] RS,
+	output       TXDATA_OUT,
+	input        RXDATA_IN,
+	output       RTS,
+	input        CTS,
+	input        DCD,
+	output       DTR,
+	input        DSR
 );
 
-input					RESET_N;
-output				RX_CLK;
-input					RX_CLK_IN;
-input					XTAL_CLK_IN;
-input					PH_2;
-input		[7:0]		DI;
-output	[7:0]		DO;
-output				IRQ;
-input		[1:0]		CS;
-input		[1:0]		RS;
-input					RW_N;
-output				TXDATA_OUT;
-input					RXDATA_IN;
-output				RTS;
-input					CTS;
-input					DCD;
-output					DTR;
-input					DSR;
+reg  [7:0]  TX_BUFFER;
+reg  [7:0]  TX_REG;
+wire [7:0]  RX_BUFFER;
+reg  [7:0]  RX_REG;
+wire [7:0]  STATUS_REG;
+reg  [7:0]  CTL_REG;
+reg  [7:0]  CMD_REG;
+reg         OVERRUN;
+reg         FRAME;
+reg         PARITY;
 
-reg		[7:0]		TX_BUFFER;
-reg		[7:0]		TX_REG;
-wire		[7:0]		RX_BUFFER;
-reg		[7:0]		RX_REG;
-wire		[7:0]		STATUS_REG;
-reg		[7:0]		CTL_REG;
-reg		[7:0]		CMD_REG;
-reg					OVERRUN;
-reg					FRAME;
-reg					PARITY;
+wire        TX_DONE;
+reg         TX_START;
+reg         TDRE;
+reg         RDRF;
+reg         rx_irq_pending;
+reg         tx_irq_pending;
 
-wire					TX_DONE;
-reg					TX_START;
-reg					TDRE;
-reg					RDRF;
-reg		[10:0]	TX_CLK_DIV;
-wire					TX_CLK;
-wire					RX_CLK;
-wire					FRAME_BUF;
-wire		[1:0]		WORD_SELECT;
-wire					RESET_X;
-wire					STOP;
-wire					PARITY_ERR;
-wire					PAR_DIS;
-reg		[7:0]		LOOPBACK;
-wire					RX_DATA;
-wire					TX_DATA;
-reg					RESET_NX;
-reg					TX_CLK_REG;
-reg		[1:0]		READ_STATE;
-wire					GOT_DATA;
-/*
-Baud rate divisors
-(for toggle of baud clock bit)
-1	50		1152
-2	75		768
-3	110	524 	-0.069396
-4	135	428 	-0.311526
-5	150	384
-6	300	192
-7	600	96
-8	1200	48
-9	1800	32
-A	2400	24
-B	3600	16
-C	4800	12
-D	7200	8
-E	9600	6
-F	19200	3
-*/
+wire        FRAME_BUF;
+wire [1:0]  WORD_SELECT;
+wire        STOP;
+wire        PARITY_ERR;
+wire        PAR_DIS;
+reg  [7:0]  LOOPBACK;
+reg  [1:0]  rx_sync;
+wire        RX_DATA;
+wire        TX_DATA;
+wire        GOT_DATA;
 
-always @ (negedge XTAL_CLK_IN or negedge RESET_X)
-begin
-	if(~RESET_X)
-	begin
-		TX_CLK_DIV <= 11'h000;
-		TX_CLK_REG <= 1'b0;
-	end
-	else
-		case (TX_CLK_DIV)
-		11'h000:
-		begin
-			TX_CLK_DIV <= 11'h001;
-			TX_CLK_REG <= ~TX_CLK_REG;
-		end
-		11'h002:
-		begin
-			if(CTL_REG[3:0] == 4'hF)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h003;
-		end
-		11'h005:
-		begin
-			if(CTL_REG[3:0] == 4'hE)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h006;
-		end
-		11'h007:
-		begin
-			if(CTL_REG[3:0] == 4'hD)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h008;
-		end
-		11'h00B:
-		begin
-			if(CTL_REG[3:0] == 4'hC)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h00C;
-		end
-		11'h00F:
-		begin
-			if(CTL_REG[3:0] == 4'hB)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h010;
-		end
-		11'h017:
-		begin
-			if(CTL_REG[3:0] == 4'hA)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h018;
-		end
-		11'h01F:
-		begin
-			if(CTL_REG[3:0] == 4'h9)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h020;
-		end
-		11'h02F:
-		begin
-			if(CTL_REG[3:0] == 4'h8)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h030;
-		end
-		11'h05F:
-		begin
-			if(CTL_REG[3:0] == 4'h7)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h060;
-		end
-		11'h0BF:
-		begin
-			if(CTL_REG[3:0] == 4'h6)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h0C0;
-		end
-		11'h17F:
-		begin
-			if(CTL_REG[3:0] == 4'h5)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h180;
-		end
-		11'h1AB:
-		begin
-			if(CTL_REG[3:0] == 4'h4)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h1AC;
-		end
-		11'h20B:
-		begin
-			if(CTL_REG[3:0] == 4'h3)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h20C;
-		end
-		11'h2FF:
-		begin
-			if(CTL_REG[3:0] == 4'h2)
-				TX_CLK_DIV <= 11'h000;
-			else
-				TX_CLK_DIV <= 11'h300;
-		end
-		11'h47F:
-		begin
-				TX_CLK_DIV <= 11'h000;
-		end
-		default:
-		begin
-			TX_CLK_DIV <= TX_CLK_DIV +1'b1;
-		end
-		endcase
+// 24-bit fractional NCO: 14,318,181.82 Hz * 2,159,164 / 2^24 = 1,843,200.06 Hz
+reg  [23:0] xtal_acc;
+reg         xtal_ce;
+wire [24:0] xtal_next = {1'b0, xtal_acc} + 25'd2159164;
+
+reg  [11:0] baud_cnt;
+reg  [11:0] div_limit;
+
+// R6551 16x baud clock divisor table from 1.8432 MHz crystal (divisor - 1).
+// SBR = 0000 selects 16x external RxC, wired to 1.8432 MHz on the Apple II
+// Super Serial Card (1,843,200 / 16 = 115,200 baud).
+always @(*) begin
+	case (CTL_REG[3:0])
+		4'h0: div_limit = 12'd0;    // 115200 (16x 1.8432 MHz)
+		4'h1: div_limit = 12'd2303; // 50
+		4'h2: div_limit = 12'd1535; // 75
+		4'h3: div_limit = 12'd1047; // 109.92
+		4'h4: div_limit = 12'd855;  // 134.58
+		4'h5: div_limit = 12'd767;  // 150
+		4'h6: div_limit = 12'd383;  // 300
+		4'h7: div_limit = 12'd191;  // 600
+		4'h8: div_limit = 12'd95;   // 1200
+		4'h9: div_limit = 12'd63;   // 1800
+		4'hA: div_limit = 12'd47;   // 2400
+		4'hB: div_limit = 12'd31;   // 3600
+		4'hC: div_limit = 12'd23;   // 4800
+		4'hD: div_limit = 12'd15;   // 7200
+		4'hE: div_limit = 12'd11;   // 9600
+		4'hF: div_limit = 12'd5;    // 19200
+	endcase
 end
 
-assign TX_CLK = (CTL_REG[3:0] == 4'h0)	?	XTAL_CLK_IN:
-														TX_CLK_REG;
+wire baud_ce = xtal_ce && (baud_cnt >= div_limit);
+wire tx_ce   = baud_ce;
+wire rx_ce   = CTL_REG[4] ? baud_ce : xtal_ce;
 
-assign RX_CLK = (CTL_REG[4] == 1'b0)	?	RX_CLK_IN:
-														TX_CLK_REG;
+wire cs_active  = (CS == 2'b01);
+wire rx_irq_en  = (CMD_REG[1:0] == 2'b01);
+wire tx_irq_en  = (CMD_REG[3:2] == 2'b01) && CMD_REG[0];
+wire irq_active = (rx_irq_pending && rx_irq_en) || (tx_irq_pending && tx_irq_en);
 
-assign RESET_X = RESET_NX 					?	1'b0:
-														RESET_N;
+assign IRQ        = ~irq_active;
+assign STATUS_REG = {irq_active, DSR, DCD, TDRE, RDRF, OVERRUN, FRAME, PARITY};
 
-always @ (negedge TX_CLK)
-begin
-		LOOPBACK <= {LOOPBACK[6:0], TX_DATA};			//half bit time FIFO
-end
+assign DO = (RS == 2'b00) ? RX_REG :
+            (RS == 2'b01) ? STATUS_REG :
+            (RS == 2'b10) ? CMD_REG :
+                            CTL_REG;
 
-assign RX_DATA = (CMD_REG[4:2] == 3'b100)	?	LOOPBACK[7]:
-															RXDATA_IN;
-
-assign TXDATA_OUT  =	(CMD_REG[4:2] == 3'b100)	?	1'b1:
-																	TX_DATA;
-
-assign STATUS_REG = {!IRQ, DSR, DCD, TDRE, RDRF, OVERRUN, FRAME, PARITY};
-
-assign DO =	(RS == 2'b00)	?	RX_REG:
-				(RS == 2'b01)	?	STATUS_REG:
-				(RS == 2'b10)	?	CMD_REG:
-										CTL_REG;
-
-assign IRQ =	({CMD_REG[1:0], RDRF} == 3'b011)							?	1'b0:
-					({CMD_REG[3:2], CMD_REG[0], TDRE} == 4'b0111)		?	1'b0:	1'b1;
-
-assign RTS = (CMD_REG[3:2] == 2'b00);
-assign DTR = ~CMD_REG[0];
-
-assign STOP =	(CTL_REG[7] == 1'b0)								?	1'b0:		// Stop = 1
-					({CTL_REG[7:5], CMD_REG[5]} == 4'b1001)	?	1'b0:		// Stop >1 but 8bit word and parity
-																				1'b1;		// Stop > 1
-
-assign PAR_DIS = ~CMD_REG[5];
+assign RTS         = (CMD_REG[3:2] == 2'b00);
+assign DTR         = ~CMD_REG[0];
+assign STOP        = (CTL_REG[7] == 1'b0) ? 1'b0 :
+                     ({CTL_REG[7:5], CMD_REG[5]} == 4'b1001) ? 1'b0 : 1'b1;
+assign PAR_DIS     = ~CMD_REG[5];
 assign WORD_SELECT = CTL_REG[6:5];
 
-always @ (negedge PH_2 or negedge RESET_N)
-begin
-	if(!RESET_N)
-		RESET_NX <= 1'b1;
-	else
-	begin
-		if({RW_N, CS, RS} == 5'b00101)						// Software RESET
-			RESET_NX <= 1'b1;
-		else
-			RESET_NX <= 1'b0;
-	end
+assign RX_DATA     = (CMD_REG[4:2] == 3'b100) ? LOOPBACK[7] : rx_sync[1];
+assign TXDATA_OUT  = (CMD_REG[4:2] == 3'b100) ? 1'b1        : TX_DATA;
+
+wire _unused_ok = &{1'b0, CTS};
+
+initial begin
+	TX_BUFFER      = 8'h00;
+	TX_REG         = 8'h00;
+	RX_REG         = 8'h00;
+	CTL_REG        = 8'h00;
+	CMD_REG        = 8'h00;
+	OVERRUN        = 1'b0;
+	FRAME          = 1'b0;
+	PARITY         = 1'b0;
+	TX_START       = 1'b0;
+	TDRE           = 1'b1;
+	RDRF           = 1'b0;
+	rx_irq_pending = 1'b0;
+	tx_irq_pending = 1'b0;
+	LOOPBACK       = 8'hFF;
+	rx_sync        = 2'b11;
+	xtal_acc       = 24'd0;
+	xtal_ce        = 1'b0;
+	baud_cnt       = 12'd0;
 end
 
-always @ (negedge PH_2 or negedge RESET_X)
-begin
-	if(!RESET_X)
-	begin
-		RDRF <= 1'b0;
-		READ_STATE <= 2'b00;
-		TX_BUFFER <= 8'h00;
-		CTL_REG <= 8'h00;
-// Commador data sheet says reset value is 02
-// but Apple will not work unless it is 00
-		CMD_REG <= 8'h00;
-		TDRE <= 1'b1;
-		TX_START <= 1'b0;
-		RX_REG <= 8'h00;
-		OVERRUN <= 1'b0;
-		FRAME <= 1'b0;
-		PARITY <= 1'b0;
-	end
-	else
-	begin
-		case (READ_STATE)
-		2'b00:
-		begin
-			if(GOT_DATA)				//Stop bit
-			begin
-				RDRF <= 1'b1;
-				READ_STATE <= 2'b01;
-				RX_REG <= RX_BUFFER;
-				OVERRUN <= 1'b0;
-				PARITY <= (PARITY_ERR & !PAR_DIS);
-				FRAME <= FRAME_BUF;
-			end
-		end
-		2'b01:
-		begin
-			if({RW_N, CS, RS} == 5'b10100)
-			begin
-				RDRF <= 1'b0;
-				READ_STATE <= 2'b10;
-				PARITY <= 1'b0;
-				OVERRUN <= 1'b0;
-				FRAME <= 1'b0;
-			end
+always @(posedge CLK_14M) begin
+	rx_sync <= {rx_sync[0], RXDATA_IN};
+	if (!RESET_N) begin
+		xtal_acc       <= 24'd0;
+		xtal_ce        <= 1'b0;
+		baud_cnt       <= 12'd0;
+		LOOPBACK       <= 8'hFF;
+		RDRF           <= 1'b0;
+		TX_BUFFER      <= 8'h00;
+		TX_REG         <= 8'h00;
+		CTL_REG        <= 8'h00;
+		CMD_REG        <= 8'h00;
+		TDRE           <= 1'b1;
+		TX_START       <= 1'b0;
+		RX_REG         <= 8'h00;
+		OVERRUN        <= 1'b0;
+		FRAME          <= 1'b0;
+		PARITY         <= 1'b0;
+		rx_irq_pending <= 1'b0;
+		tx_irq_pending <= 1'b0;
+	end else begin
+		xtal_acc <= xtal_next[23:0];
+		xtal_ce  <= xtal_next[24];
+
+		if (xtal_ce) begin
+			if (baud_cnt >= div_limit)
+				baud_cnt <= 12'd0;
 			else
-			begin
-				if(~GOT_DATA)
-					READ_STATE <= 2'b11;
+				baud_cnt <= baud_cnt + 12'd1;
+		end
+
+		if (tx_ce)
+			LOOPBACK <= {LOOPBACK[6:0], TX_DATA};
+
+		if (!TX_DONE)
+			TX_START <= 1'b0;
+
+		if (!TDRE && TX_DONE && !TX_START && !(BUS_CE && cs_active && !RW_N && (RS == 2'b00))) begin
+			TX_BUFFER      <= TX_REG;
+			TDRE           <= 1'b1;
+			tx_irq_pending <= 1'b1;
+			TX_START       <= 1'b1;
+		end
+
+		if (BUS_CE && cs_active) begin
+			if (RW_N) begin
+				case (RS)
+					2'b00: begin
+						// Read Receiver Data Register: clears RDRF and error flags
+						RDRF           <= 1'b0;
+						rx_irq_pending <= 1'b0;
+						OVERRUN        <= 1'b0;
+						FRAME          <= 1'b0;
+						PARITY         <= 1'b0;
+					end
+					2'b01: begin
+						// Read Status Register: clears IRQ while preserving RDRF
+						rx_irq_pending <= 1'b0;
+						tx_irq_pending <= 1'b0;
+					end
+					default: ;
+				endcase
+			end else begin
+				case (RS)
+					2'b00: begin
+						// Write Transmitter Data Register
+						TX_REG         <= DI;
+						TDRE           <= 1'b0;
+						tx_irq_pending <= 1'b0;
+					end
+					2'b01: begin
+						// Programmed Reset: preserves CTL_REG and CMD_REG[7:5]
+						CMD_REG[4:0]   <= 5'b00010;
+						OVERRUN        <= 1'b0;
+						rx_irq_pending <= 1'b0;
+						tx_irq_pending <= 1'b0;
+					end
+					2'b10: begin
+						// Write Command Register
+						CMD_REG <= DI;
+						if (!DI[0]) begin
+							rx_irq_pending <= 1'b0;
+							tx_irq_pending <= 1'b0;
+						end else if ((DI[3:2] == 2'b01) && TDRE) begin
+							tx_irq_pending <= 1'b1;
+						end
+					end
+					2'b11: begin
+						// Write Control Register
+						CTL_REG  <= DI;
+						baud_cnt <= 12'd0;
+					end
+				endcase
 			end
 		end
-		2'b10:
-		begin
-			if(~GOT_DATA)
-				READ_STATE <= 2'b00;
-		end
-		2'b11:
-		begin
-			if({RW_N, CS, RS} == 5'b10100)
-			begin
-				RDRF <= 1'b0;
-				READ_STATE <= 2'b00;
-				PARITY <= 1'b0;
-				OVERRUN <= 1'b0;
-				FRAME <= 1'b0;
-			end
-			else
-			begin
-				if(GOT_DATA)
-				begin
-					RDRF <= 1'b1;
-					READ_STATE <= 2'b01;
-					OVERRUN <= 1'b1;
-					PARITY <= (PARITY_ERR & !PAR_DIS);
-					FRAME <= FRAME_BUF;
-					RX_REG <= RX_BUFFER;
-				end
-			end
-		end
-		endcase
 
-		if({RW_N, CS, RS} == 5'b00100)						// Write TX data register
-			TX_REG <= DI;
-
-		if({RW_N, CS, RS} == 5'b00110)						// Write CMD register
-			CMD_REG <= DI;
-
-		if({RW_N, CS, RS} == 5'b00111)						// Write CTL register
-			CTL_REG <= DI;
-
-		if(~TDRE & TX_DONE & ~TX_START & ~(CS == 2'b01))
-		begin
-			TX_BUFFER <= TX_REG;
-			TDRE <= 1'b1;
-			TX_START <= 1'b1;
-		end
-		else
-		begin
-			if({RW_N, CS, RS} == 5'b00100)					// Write TX data register
-				TDRE <= 1'b0;
-			if(~TX_DONE)
-				TX_START <= 1'b0;
+		if (GOT_DATA) begin
+			if (RDRF && !(BUS_CE && cs_active && RW_N && (RS == 2'b00)))
+				OVERRUN <= 1'b1;
+			RX_REG         <= RX_BUFFER;
+			RDRF           <= 1'b1;
+			rx_irq_pending <= 1'b1;
+			PARITY         <= PARITY_ERR & ~PAR_DIS;
+			FRAME          <= FRAME_BUF;
 		end
 	end
 end
 
 uart51_tx tx(
-.RESET_N(RESET_X),
-.BAUD_CLK(TX_CLK),
-.TX_DATA(TX_DATA),
-.TX_START(TX_START),
-.TX_DONE(TX_DONE),
-.TX_STOP(STOP),
-.TX_WORD(WORD_SELECT),
-.TX_PAR_DIS(PAR_DIS),
-.TX_PARITY(CMD_REG[7:6]),
-.CTS(CTS),
-.TX_BUFFER(TX_BUFFER)
+	.CLK        (CLK_14M),
+	.RESET_N    (RESET_N),
+	.BAUD_CE    (tx_ce),
+	.TX_DATA    (TX_DATA),
+	.TX_START   (TX_START),
+	.TX_DONE    (TX_DONE),
+	.TX_STOP    (STOP),
+	.TX_WORD    (WORD_SELECT),
+	.TX_PAR_DIS (PAR_DIS),
+	.TX_PARITY  (CMD_REG[7:6]),
+	.TX_BUFFER  (TX_BUFFER)
 );
 
 uart51_rx rx(
-.RESET_N(RESET_X),
-.BAUD_CLK(RX_CLK),
-.RX_DATA(RX_DATA),
-.RX_BUFFER(RX_BUFFER),
-.RX_WORD(WORD_SELECT),
-.RX_PAR_DIS(PAR_DIS),
-.RX_PARITY(CMD_REG[7:6]),
-.PARITY_ERR(PARITY_ERR),
-.FRAME(FRAME_BUF),
-.READY(GOT_DATA)
+	.CLK        (CLK_14M),
+	.RESET_N    (RESET_N),
+	.BAUD_CE    (rx_ce),
+	.RX_DATA    (RX_DATA),
+	.RX_BUFFER  (RX_BUFFER),
+	.RX_WORD    (WORD_SELECT),
+	.RX_PAR_DIS (PAR_DIS),
+	.RX_PARITY  (CMD_REG[7:6]),
+	.PARITY_ERR (PARITY_ERR),
+	.FRAME      (FRAME_BUF),
+	.READY      (GOT_DATA)
 );
 
 endmodule
+/* verilator lint_on DECLFILENAME */

@@ -56,13 +56,11 @@ reg  [ 6:0] pres;
 reg  [ 1:0] cendiv;
 reg  [ 3:0] pc_ddr, pc_latch;
 reg         port_cs, ram_cs, prmx_l, mor_l, fpin_l;
-wire        fpin, mcu_i, tirq, prmx, tstop;
+wire        fpin, tirq, prmx, tstop;
 wire [ 7:0] nx_tdr, prfull;
 
-integer k;
-
 assign rom_addr = rst ? MOR_ADDR[ROMW-1:0] : addr[ROMW-1:0];
-assign ram_we   = ram_cs & wr;
+assign ram_we   = ram_cs & wr & cen;
 assign fpin     = (cendiv[1] | tcr[TIN]) & (timer | ~|{tcr[TIE],mor[TOPT]});
 assign nx_tdr   = tdr-1'd1;
 assign tirq     = tcr[TIR] & ~tcr[TIM]; // 6 => mask
@@ -79,7 +77,7 @@ end
 // Ports
 always @(posedge clk) if(rst) mor <= rom_data;
 
-always @(posedge clk, posedge rst) begin
+always @(posedge clk) begin
     if( rst ) begin
         pa_latch <= 0; pa_ddr <= 0;
         pb_latch <= 0; pb_ddr <= 0;
@@ -143,7 +141,7 @@ always @(*) begin
     endcase
 end
 
-reg [7:0] intram[128];
+(* ramstyle = "M10K" *) reg [7:0] intram[0:127];
 always @(posedge clk) begin
     ram_dout <= intram[addr[6:0]];
     if (ram_we) intram[addr[6:0]] <= dout;

@@ -20,7 +20,7 @@ module jt6805_ctrl(
     input        rst,
     input        clk,
     input        cen,
-    input [12:0] md,
+    input  [7:0] md,
     // interrupts
     input        i,
     input        irq,
@@ -52,38 +52,51 @@ wire       halt, swi, ni;
 `include "6805_param.vh"
 `include "6805.vh"
 
-reg  [2:0] iv_sel;
 reg        irq_l, pendng;
 wire [3:0] nx_ualo = uaddr[3:0] + 1'd1;
 
-always @(posedge clk, posedge rst) begin
+always @* begin
+    nx_uaddr = uaddr;
+    if( rst ) begin
+        nx_uaddr = IVRD_SEQA;
+    end else if( cen ) begin
+        if(~halt & ~stop) nx_uaddr[3:0] = nx_ualo;
+        if( ni | halt | stop ) begin
+            nx_uaddr = { md, 4'd0 };
+            if( ~i ) begin
+                if( pendng || tirq )
+                    nx_uaddr = ISRV_SEQA;
+            end
+        end
+        if( jsr_en )
+            nx_uaddr = jsr_ua;
+    end
+end
+
+always @(posedge clk) begin
     if( rst ) begin
         uaddr   <= IVRD_SEQA;
         jsr_ret <= 0;
         iv      <= 7;
         pendng  <= 0;
+        irq_l   <= 0;
     end else if(cen) begin
         irq_l <= irq;
         if( irq & ~irq_l ) pendng <= 1;
-        if(~halt&~stop) uaddr[3:0] <= nx_ualo;
+        uaddr <= nx_uaddr;
         if( swi ) iv <= 6;
         if( ni | halt | stop) begin
-            uaddr <= { md[7:0], 4'd0 };
             if( ~i ) begin
                 if( pendng ) begin
                     iv     <= 5;
                     pendng <= 0;
-                    uaddr  <= ISRV_SEQA; // irq service
                 end else if( tirq ) begin
                     iv    <= 4;
-                    uaddr <= ISRV_SEQA;
                 end
             end
         end
         if( jsr_en ) begin
-            jsr_ret <= uaddr;
-            jsr_ret[3:0] <= nx_ualo;
-            uaddr   <= jsr_ua;
+            jsr_ret <= { uaddr[11:4], nx_ualo };
         end
     end
 end
