@@ -66,8 +66,8 @@ module woz_bram #(
                 .init_file(init_file),
                 .intended_device_family("Cyclone V"),
                 .ram_block_type("M10K"),
-                .read_during_write_mode_port_a("OLD_DATA"),
-                .read_during_write_mode_port_b("OLD_DATA")
+                .read_during_write_mode_port_a("NEW_DATA_NO_NBE_READ"),
+                .read_during_write_mode_port_b("NEW_DATA_NO_NBE_READ")
             ) ram_tdp (
                 .clock0(clock_a),
                 .clock1(clock_b),
