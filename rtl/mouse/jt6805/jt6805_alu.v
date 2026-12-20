@@ -17,13 +17,9 @@
     Date: 4-12-2023 */
 /* verilator coverage_off */
 module jt6805_alu(
-    input          rst,
-    input          clk,
-    input          cen,
     input   [ 1:0] carry_sel,
     input   [ 3:0] alu_sel,
     input          cin,
-    input          hin,
     input   [12:0] op0, op1,
 
     output reg        ho,

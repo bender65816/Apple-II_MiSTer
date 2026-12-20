@@ -1,5 +1,5 @@
 reg jsr_en;
-reg [11:0] jsr_ua, jsr_ret, uaddr;
+reg [11:0] jsr_ua, jsr_ret, uaddr, nx_uaddr;
 
 // wire [3:0] alu_sel;
 // wire [1:0] brt_sel;
@@ -23,14 +23,17 @@ reg [11:0] jsr_ua, jsr_ret, uaddr;
 // wire       md_shift;
 // wire       stop;
 
-reg  [38:0] ucode_rom[0:2**12-1];
-wire [38:0] ucode_data;
+(* ramstyle = "M10K" *) reg [38:0] ucode_rom[0:2**12-1];
+reg [38:0] ucode_data;
 
 initial begin
     $readmemb("6805.uc",ucode_rom);
 end
 
-assign ucode_data = ucode_rom[uaddr];
+// Reset-free synchronous ROM read indexed by next microcode address
+always @(posedge clk) begin
+    ucode_data <= ucode_rom[nx_uaddr];
+end
 
 assign branch     = ucode_data[ 4+:1];
 assign brlatch    = ucode_data[ 5+:1];

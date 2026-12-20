@@ -7,7 +7,7 @@ module applemouse_rom(
     input [10:0] addr;
     output reg [7:0] data;
 
-    reg [7:0] rom_data [0:2047];
+    (* ramstyle = "M10K" *) reg [7:0] rom_data [0:2047];
     initial begin
         rom_data[0] = 8'h2C;
         rom_data[1] = 8'h58;

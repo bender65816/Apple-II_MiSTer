@@ -26,6 +26,7 @@
 module pia6821(
     clk,
     rst,
+    bus_ce,
     cs,
     rw,
     addr,
@@ -50,6 +51,7 @@ module pia6821(
 );
     input        clk;
     input        rst;
+    input        bus_ce;
     input        cs;
     input        rw;
     input  [1:0] addr;
@@ -81,7 +83,7 @@ module pia6821(
     reg [7:0] portb_data;
     reg [5:0] portb_ctrl;
     wire      portb_read;
-    reg       portb_write;
+    wire      portb_write;
 
     reg       ca1_del;
     reg       ca1_rise;
@@ -115,11 +117,14 @@ module pia6821(
     wire [7:0] pa_read_data;
     wire [7:0] pb_read_data;
 
+    // MC6821: read data stays driven while selected; IRQ flags and read/write
+    // handshakes fire once at the bus_ce (PHI0 falling) strobe on PRA/PRB.
     assign pa_read_data = porta_ctrl[2] ? pa_i : porta_ddr;
-    assign porta_read   = porta_ctrl[2] & cs;
+    assign porta_read   = bus_ce & cs & rw & (addr == 2'b00) & porta_ctrl[2];
 
     assign pb_read_data = portb_ctrl[2] ? ((portb_ddr & portb_data) | (~portb_ddr & pb_i)) : portb_ddr;
-    assign portb_read   = portb_ctrl[2] & cs;
+    assign portb_read   = bus_ce & cs & rw & (addr == 2'b10) & portb_ctrl[2];
+    assign portb_write  = bus_ce & cs & (~rw) & (addr == 2'b10) & portb_ctrl[2];
 
     always @(*)
     begin: pia_read
@@ -135,7 +140,7 @@ module pia6821(
     //---------------------------------
     // Write I/O ports
     //---------------------------------
-    always @(posedge clk or posedge rst)
+    always @(posedge clk)
     begin: pia_write
         if (rst == 1'b1)
         begin
@@ -145,44 +150,26 @@ module pia6821(
             portb_ddr  <= 8'b0;
             portb_data <= 8'b0;
             portb_ctrl <= 6'b0;
-            portb_write <= 1'b0;
         end
-        else if (cs == 1'b1 && rw == 1'b0)
+        else if (bus_ce == 1'b1 && cs == 1'b1 && rw == 1'b0)
         begin
             case (addr)
                 2'b00 :
                     if (porta_ctrl[2] == 1'b0)
-                    begin
                         porta_ddr  <= data_in;
-                        porta_data <= porta_data;
-                    end
                     else
-                    begin
-                        porta_ddr  <= porta_ddr;
                         porta_data <= data_in;
-                    end
                 2'b01 :
                     porta_ctrl <= data_in[5:0];
                 2'b10 :
                     if (portb_ctrl[2] == 1'b0)
-                    begin
                         portb_ddr  <= data_in;
-                        portb_data <= portb_data;
-                    end
                     else
-                    begin
-                        portb_ddr  <= portb_ddr;
                         portb_data <= data_in;
-                    end
                 2'b11 :
                     portb_ctrl <= data_in[5:0];
                 default : ;
             endcase
-            portb_write <= (addr == 2'b10 && portb_ctrl[2] == 1'b1) ? 1'b1 : 1'b0;
-        end
-        else
-        begin
-            portb_write <= 1'b0;
         end
     end
 
@@ -195,7 +182,7 @@ module pia6821(
     //---------------------------------
     // CA1 Edge detect
     //---------------------------------
-    always @(negedge clk or posedge rst)
+    always @(posedge clk)
     begin: ca1_input
         if (rst == 1'b1)
         begin
@@ -221,7 +208,7 @@ module pia6821(
     //---------------------------------
     // CA2 Edge detect
     //---------------------------------
-    always @(negedge clk or posedge rst)
+    always @(posedge clk)
     begin: ca2_input
         if (rst == 1'b1)
         begin
@@ -247,24 +234,25 @@ module pia6821(
     //---------------------------------
     // CA2 output control
     //---------------------------------
-    always @(negedge clk or posedge rst)
+    always @(posedge clk)
     begin: ca2_output
         if (rst == 1'b1)
             ca2_out <= 1'b0;
         else
             case (porta_ctrl[5:3])
-                3'b100 :		// read PA clears, CA1 edge sets
+                3'b100 :        // read PA clears, CA1 edge sets
                     if (porta_read == 1'b1)
                         ca2_out <= 1'b0;
                     else if (ca1_edge == 1'b1)
                         ca2_out <= 1'b1;
-                3'b101 :		// read PA clears, E sets
-                    ca2_out <= ~porta_read;
-                3'b110 :		// set low
+                3'b101 :        // read PA clears, next E restores
+                    if (bus_ce == 1'b1)
+                        ca2_out <= ~porta_read;
+                3'b110 :        // set low
                     ca2_out <= 1'b0;
-                3'b111 :		// set high
+                3'b111 :        // set high
                     ca2_out <= 1'b1;
-                default :		// no change
+                default :       // no change
                     ;
             endcase
     end
@@ -284,7 +272,7 @@ module pia6821(
     //---------------------------------
     // CB1 Edge detect
     //---------------------------------
-    always @(negedge clk or posedge rst)
+    always @(posedge clk)
     begin: cb1_input
         if (rst == 1'b1)
         begin
@@ -310,7 +298,7 @@ module pia6821(
     //---------------------------------
     // CB2 Edge detect
     //---------------------------------
-    always @(negedge clk or posedge rst)
+    always @(posedge clk)
     begin: cb2_input
         if (rst == 1'b1)
         begin
@@ -336,24 +324,25 @@ module pia6821(
     //---------------------------------
     // CB2 output control
     //---------------------------------
-    always @(negedge clk or posedge rst)
+    always @(posedge clk)
     begin: cb2_output
         if (rst == 1'b1)
             cb2_out <= 1'b0;
         else
             case (portb_ctrl[5:3])
-                3'b100 :		// write PB clears, CB1 edge sets
+                3'b100 :        // write PB clears, CB1 edge sets
                     if (portb_write == 1'b1)
                         cb2_out <= 1'b0;
                     else if (cb1_edge == 1'b1)
                         cb2_out <= 1'b1;
-                3'b101 :		// write PB clears, E sets
-                    cb2_out <= ~portb_write;
-                3'b110 :		// set low
+                3'b101 :        // write PB clears, next E restores
+                    if (bus_ce == 1'b1)
+                        cb2_out <= ~portb_write;
+                3'b110 :        // set low
                     cb2_out <= 1'b0;
-                3'b111 :		// set high
+                3'b111 :        // set high
                     cb2_out <= 1'b1;
-                default :		// no change
+                default :       // no change
                     ;
             endcase
     end

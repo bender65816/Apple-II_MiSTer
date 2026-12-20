@@ -35,9 +35,10 @@ module jt6805(
     output            rd   // input sampled on this enabled clock edge
 );
 
-wire [12:0] op0, op1, rslt,md;
+wire [12:0] op0, op1, rslt;
+wire [ 7:0] md;
 wire [ 2:0] rslt_cc, iv;
-wire        h, rslt_h, c, i;
+wire        rslt_h, c, i;
 
 wire [3:0] alu_sel;
 wire [1:0] brt_sel;
@@ -54,7 +55,6 @@ wire       fetch;
 wire       op0inv;
 wire       inc_pc;
 wire       md_shift;
-wire       swi;
 
 // Address alone also selects peripherals during microcode wait cycles.
 // Only fetch consumes din; expose that event to input devices.
@@ -90,13 +90,9 @@ jt6805_ctrl u_ctrl(
 );
 
 jt6805_alu u_alu(
-    .rst        ( rst       ),
-    .clk        ( clk       ),
-    .cen        ( cen       ),
     .carry_sel  ( carry_sel ),
     .alu_sel    ( alu_sel   ),
     .cin        ( c         ),
-    .hin        ( h         ),
     .op0        ( op0       ),
     .op1        ( op1       ),
     .ho         ( rslt_h    ),
@@ -115,7 +111,6 @@ jt6805_regs u_regs(
     .inc_pc     ( inc_pc    ),
     .md_shift   ( md_shift  ),
     .op0inv     ( op0inv    ),
-    .wr         ( wr        ),
     .brt_sel    ( brt_sel   ),
     .ea_sel     ( ea_sel    ),
     .opnd_sel   ( opnd_sel  ),
@@ -132,7 +127,6 @@ jt6805_regs u_regs(
     .rslt_cc    ( rslt_cc   ),
     .op0        ( op0       ),
     .op1        ( op1       ),
-    .h          ( h         ),
     .c          ( c         ),
     .din        ( din       ),
     .addr       ( addr      ),
