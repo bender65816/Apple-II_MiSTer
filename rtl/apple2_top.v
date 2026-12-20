@@ -761,6 +761,20 @@ module apple2_top (
         .IMG_SIZE(IMG_SIZE)
     );
 
+    wire snd_cold_rst = reset_cold | soft_reset;
+    reg  q3_d;
+    initial q3_d = 1'b0;
+    always @(posedge CLK_14M) begin
+        if (machine_ce)
+            q3_d <= CLK_2M;
+    end
+
+    wire snd_ph0_en    = machine_ce & ~cpu_stall & cpu_phi0_end;
+    wire snd_q3_en     = machine_ce & ~cpu_stall & (~q3_d & CLK_2M);
+    wire z80_bus_valid = ~z80_mreq_n & z80_rfsh_n;
+    wire snd_bus_qual  = ~zsel | z80_bus_valid;
+    wire snd_bus_ce    = snd_ph0_en & (zsel ? z80_bus_valid : ~CPU_WAIT);
+
 // HDD presence: the full build and SIM_FAST_HDD keep it; plain SIM_FAST stubs slot 7.
 `ifdef SIM_FAST
   `ifdef SIM_FAST_HDD
@@ -772,6 +786,7 @@ module apple2_top (
 `ifdef __HDD_PRESENT
     hdd hdd(
         .CLK_14M(CLK_14M),
+        .BUS_CE(snd_bus_ce),
         .IO_SELECT(IO_SELECT[7]),
         .DEVICE_SELECT(DEVICE_SELECT[7]),
         .RESET(reset),
@@ -796,20 +811,6 @@ module apple2_top (
     assign HDD_READ   = 1'b0;
     assign HDD_WRITE  = 1'b0;
 `endif
-
-    wire snd_cold_rst = reset_cold | soft_reset;
-    reg  q3_d;
-    initial q3_d = 1'b0;
-    always @(posedge CLK_14M) begin
-        if (machine_ce)
-            q3_d <= CLK_2M;
-    end
-
-    wire snd_ph0_en    = machine_ce & ~cpu_stall & cpu_phi0_end;
-    wire snd_q3_en     = machine_ce & ~cpu_stall & (~q3_d & CLK_2M);
-    wire z80_bus_valid = ~z80_mreq_n & z80_rfsh_n;
-    wire snd_bus_qual  = ~zsel | z80_bus_valid;
-    wire snd_bus_ce    = snd_ph0_en & (zsel ? z80_bus_valid : ~CPU_WAIT);
 
     wire snd_en     = (sndcard_mode != 2'd0);
     wire snd_in_s4  = snd_en & ~sndcard_slot5;
