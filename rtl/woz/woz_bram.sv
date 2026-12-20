@@ -30,15 +30,13 @@ module woz_bram #(
 
     generate
         if (TRUE_DUAL_PORT != 0) begin : gen_tdp
+            wire unused_tdp = &{1'b0, clock_b};
             always @(posedge clock_a) begin
                 if (wren_a)
                     mem[address_a] <= data_a;
-                q_a <= mem[address_a];
-            end
-
-            always @(posedge clock_b) begin
-                if (wren_b)
+                else if (wren_b)
                     mem[address_b] <= data_b;
+                q_a <= mem[address_a];
                 q_b <= mem[address_b];
             end
         end else begin : gen_sdp

@@ -721,11 +721,12 @@ module apple2_top (
     assign DISK_ACT = ~(D1_ACTIVE | D2_ACTIVE);
 
     // WOZ Disk II slot controller (rtl/woz/disk_ii_woz.sv)
-    wire clk_14m_disk = CLK_14M & machine_ce & ~cpu_stall;
+    wire disk_ce = machine_ce & ~cpu_stall;
     wire w_d1_step, w_d2_step, w_d1_trk0, w_d2_trk0, w_d1_io, w_d2_io;
     wire w_d1_motor, w_d2_motor;
     disk_ii_woz disk(
-        .CLK_14M(clk_14m_disk),
+        .CLK_14M(CLK_14M),
+        .DISK_CE(disk_ce),
         .RESET(reset),
         .DD_RESET(reset_cold),
         .PHASE_ZERO(PHASE_ZERO),
