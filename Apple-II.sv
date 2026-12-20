@@ -762,7 +762,9 @@ apple2_top apple2_top
 	.sndcard_slot5(sndcard_slot5),
 	.sndcard_vol(sndcard_vol),
 	.saturn_5_inslot(saturn_5_inslot),
-	.softcard_4_inslot(softcard_4_inslot)
+	.softcard_4_inslot(softcard_4_inslot),
+	.font_b_addr({~status[23], 2'b00, virtual_font_alternate | virtual_font_lowercase, virtual_font_character[5:0], virtual_font_row}),
+	.font_b_dout(virtual_font_data)
 );
 
 wire [2:0] scale = status[11:9];
@@ -817,20 +819,6 @@ drive_status_overlay drive_status_overlay
 	.hdd_mounted(hdd_mounted),
 	.hdd_activity(hdd_read | hdd_write),
 	.rgb_out(drive_overlay_rgb)
-);
-
-apple2_font_rom apple2_font_rom
-(
-	.CLK_14M(clk_sys),
-	.ROMSWITCH(~status[23]),
-	.alternate_character(virtual_font_alternate),
-	.lowercase_character(virtual_font_lowercase),
-	.character_code(virtual_font_character),
-	.glyph_row(virtual_font_row),
-	.ioctl_addr(ioctl_addr),
-	.ioctl_data(ioctl_data),
-	.ioctl_wr(ioctl_wr),
-	.glyph_data(virtual_font_data)
 );
 
 virtual_keyboard_overlay virtual_keyboard_overlay

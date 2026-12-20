@@ -2,8 +2,6 @@ set_global_assignment -name SDC_FILE Apple-II.sdc
 set_global_assignment -name QIP_FILE rtl/T80/T80.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/nmos6502/cpu_65c02.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/nmos6502/cpu_alu.sv
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/wdc65c02/cpu_65c02.sv
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/wdc65c02/cpu_alu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/phasor/via6522.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/phasor/ay8913.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/phasor/ssi263.sv
@@ -28,7 +26,6 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/no_slot_clock.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/nsc_ticker.sv
 set_global_assignment -name VERILOG_FILE rtl/rom.v
 set_global_assignment -name VHDL_FILE rtl/spram.vhd
-set_global_assignment -name VERILOG_FILE rtl/apple2_font_rom.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/woz/disk_ii_woz.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/woz/woz_floppy_controller.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/woz/flux_drive.v

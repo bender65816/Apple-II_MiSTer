@@ -149,7 +149,9 @@ module apple2_top (
     sndcard_slot5,
     sndcard_vol,
     saturn_5_inslot,
-    softcard_4_inslot
+    softcard_4_inslot,
+    font_b_addr,
+    font_b_dout
 );
     input         CLK_14M;
     input         CLK_50M;
@@ -318,6 +320,8 @@ module apple2_top (
     input  [1:0]  sndcard_vol;
     input         saturn_5_inslot;
     input         softcard_4_inslot; // Microsoft Z80 Softcard (slot 4)
+    input  [12:0] font_b_addr;
+    output [7:0]  font_b_dout;
 
     wire          CLK_2M;
     reg           CLK_2M_D;
@@ -412,8 +416,13 @@ module apple2_top (
     reg  [8:0]  spk_sum = 9'd0;
     reg  [9:0]  spk_avg = 10'd0;
     wire [8:0]  spk_sum_now = spk_sum + {8'b0, spk_bit};
-    wire [17:0] spk_prod = {spk_sum_now, 9'b0};      // *512, max 152576 < 2^18
-    wire [17:0] spk_div  = spk_prod / 18'd298;        // max 512
+    // Exact reciprocal for floor((s * 512) / 298) across s in 0..298: (s * 56300) >> 15
+    wire [24:0] spk_scaled  = ({spk_sum_now, 16'b0})
+                            - ({3'b0, spk_sum_now, 13'b0})
+                            - ({6'b0, spk_sum_now, 10'b0})
+                            - ({12'b0, spk_sum_now, 4'b0})
+                            - ({14'b0, spk_sum_now, 2'b0});
+    wire [9:0]  spk_div     = spk_scaled[24:15];
 
     reg           joyx;
     reg           joyy;
@@ -597,7 +606,9 @@ module apple2_top (
         .Z80_WE(z80_mem_we),
         .CPU_DI(z80_DI),
         .VIDEO_DL_OUT(video_dl),
-        .CPU_PHI0_END(cpu_phi0_end)
+        .CPU_PHI0_END(cpu_phi0_end),
+        .FONT_B_ADDR(font_b_addr),
+        .FONT_B_DOUT(font_b_dout)
     );
 
     assign ss_rdata = (ss_addr == 10'd8) ?
@@ -872,6 +883,7 @@ module apple2_top (
         .CLK_14M(CLK_14M),
         .CLK_2M(CLK_2M),
         .PH_2(PHASE_ZERO),
+        .BUS_CE(snd_bus_ce),
         .IO_SELECT_N(~IO_SELECT[2]),
         .DEVICE_SELECT_N(~DEVICE_SELECT[2]),
         .IO_STROBE_N(~IO_STROBE),
