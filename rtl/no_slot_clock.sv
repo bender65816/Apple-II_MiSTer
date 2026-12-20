@@ -101,6 +101,8 @@ always_comb begin
     end
 
     if (nsc_access) begin
+        wr_data_bit_d = 1'b0;
+        wr_data_en_d  = 1'b0;
         if (addr[2]) begin
             if (!clock_reg_en_q) begin
                 // Read at A2=1 resets recognition sequence and arms writes.
@@ -121,7 +123,7 @@ always_comb begin
                 cmp_reg_cnt_d = cmp_reg_cnt_q + 7'd1;
             end
         end
-    end else begin
+    end else if (strobe || !slot_sel || !rw || addr[3] || !addr[2]) begin
         wr_data_bit_d = 1'b0;
         wr_data_en_d  = 1'b0;
     end
