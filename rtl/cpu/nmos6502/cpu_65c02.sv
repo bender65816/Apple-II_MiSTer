@@ -37,25 +37,23 @@
 // the datasheet describes as the correct substitute for the bi-directional
 // pin. stall, stp_nop and the savestate bus are additions, not 65C02 pins.
 //
-// WDC_MODE selects between the NMOS 6502 and W65C02S bus/flag behaviors
-// listed in W65C02S datasheet Table 7-1 (Microprocessor Operational
-// Enhancements). It changes bus cycles and flags only - the decoded
-// instruction set is always the 65C02 one (the Rockwell bit ops, the
-// (zp) mode and the NOP-ified undefined opcodes are present in both
-// modes), and decimal ADC/SBC always produce the CMOS-correct N/Z.
-// The ST2204 is a 65C02, so this core is instantiated with WDC_MODE = 1.
+// wdc_mode selects at runtime between NMOS 6502 (0) and W65C02S (1) instruction
+// decoding, bus cycles, interrupt D-flag handling, JMP ($xxFF) page wrap, and
+// decimal ADC/SBC flag and cycle behavior per MOS 6502 and WDC W65C02S
+// datasheet Table 7-1.
 
+/* verilator lint_off DECLFILENAME */
 module nmos6502
 #(
-	parameter [9:0] SS_BASE  = 10'd0,  // savestate word base address
-	parameter       WDC_MODE = 1'b1    // 1: W65C02S, 0: NMOS 6502
+	parameter [9:0] SS_BASE  = 10'd0   // savestate word base address
 )
 (
 	input  wire        clk,
-	input  wire        ce,             // 6 MHz phase 2 enable
+	input  wire        ce,             // phase 2 falling-edge enable
 	input  wire        ce_n,           // mid-cycle (phase 1) enable
 	input  wire        reset,          // active high, synchronous
 	input  wire        stall,          // hold in place (LCDC/DMA/savestate)
+	input  wire        wdc_mode,       // 0: NMOS 6502, 1: WDC W65C02S
 
 	input  wire        irq_n,          // level-sensitive IRQ
 	input  wire        nmi_n,          // edge-sensitive NMI
@@ -203,8 +201,12 @@ module nmos6502
 				3'b010: begin dc_class = C_ALU; dc_alu = ALU_EOR; dc_dst = R_A; dc_wr_nz = 1'b1; end
 				3'b011: begin dc_class = C_ALU; dc_alu = ALU_ADC; dc_dst = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; dc_wr_v = 1'b1; end
 				3'b100: begin
-					if (d_bbb == 3'b010) begin dc_class = C_BITI; dc_alu = ALU_BIT; end   // $89 BIT #
-					else begin dc_class = C_STORE; dc_src = R_A; end
+					if (d_bbb == 3'b010) begin
+						if (wdc_mode) begin dc_class = C_BITI; dc_alu = ALU_BIT; end // $89 BIT #
+						else begin dc_class = C_NOP; end                             // NMOS 2-byte NOP #
+					end else begin
+						dc_class = C_STORE; dc_src = R_A;
+					end
 				end
 				3'b101: begin dc_class = C_ALU; dc_alu = ALU_PASS; dc_dst = R_A; dc_wr_nz = 1'b1; end
 				3'b110: begin dc_class = C_CMP; dc_alu = ALU_CMP; dc_src = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; end
@@ -225,18 +227,22 @@ module nmos6502
 				3'b111: dc_mode = (d_aaa == 3'b101) ? M_ABY : M_ABX;
 			endcase
 			if (d_bbb == 3'b100) begin
-				// $x2 column: 65C02 (zp) versions of the cc=01 ops. bbb=100
-				// forces ir[4]=1, so every row here is a real (zp) opcode.
-				case (d_aaa)
-					3'b000: begin dc_class = C_ALU; dc_alu = ALU_ORA; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $12
-					3'b001: begin dc_class = C_ALU; dc_alu = ALU_AND; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $32
-					3'b010: begin dc_class = C_ALU; dc_alu = ALU_EOR; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $52
-					3'b011: begin dc_class = C_ALU; dc_alu = ALU_ADC; dc_dst = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; dc_wr_v = 1'b1; end // $72
-					3'b100: begin dc_class = C_STORE; dc_src = R_A; end                                     // $92
-					3'b101: begin dc_class = C_ALU; dc_alu = ALU_PASS; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $B2
-					3'b110: begin dc_class = C_CMP; dc_alu = ALU_CMP; dc_src = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; end // $D2
-					3'b111: begin dc_class = C_ALU; dc_alu = ALU_SBC; dc_dst = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; dc_wr_v = 1'b1; end // $F2
-				endcase
+				// $x2 column: 65C02 (zp) versions of the cc=01 ops.
+				if (wdc_mode) begin
+					case (d_aaa)
+						3'b000: begin dc_class = C_ALU; dc_alu = ALU_ORA; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $12
+						3'b001: begin dc_class = C_ALU; dc_alu = ALU_AND; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $32
+						3'b010: begin dc_class = C_ALU; dc_alu = ALU_EOR; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $52
+						3'b011: begin dc_class = C_ALU; dc_alu = ALU_ADC; dc_dst = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; dc_wr_v = 1'b1; end // $72
+						3'b100: begin dc_class = C_STORE; dc_src = R_A; end                                     // $92
+						3'b101: begin dc_class = C_ALU; dc_alu = ALU_PASS; dc_dst = R_A; dc_wr_nz = 1'b1; end   // $B2
+						3'b110: begin dc_class = C_CMP; dc_alu = ALU_CMP; dc_src = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; end // $D2
+						3'b111: begin dc_class = C_ALU; dc_alu = ALU_SBC; dc_dst = R_A; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; dc_wr_v = 1'b1; end // $F2
+					endcase
+				end else begin
+					dc_mode  = M_IMM;
+					dc_class = C_NOP;
+				end
 			end else begin
 				case (d_aaa)
 					3'b000, 3'b001, 3'b010, 3'b011: begin
@@ -274,26 +280,38 @@ module nmos6502
 					3'b110: begin
 						// DEC / DEX($CA) / $DA PHX
 						if (dc_mode == M_ACC) begin dc_class = C_TXFR; dc_src = R_X; dc_dst = R_X; dc_alu = ALU_DEC; dc_wr_nz = 1'b1; end // $CA DEX
-						else if (dc_mode == M_IMP) begin dc_class = C_PUSH; dc_src = R_X; end   // $DA PHX
+						else if (dc_mode == M_IMP) begin
+							if (wdc_mode) begin dc_class = C_PUSH; dc_src = R_X; end // $DA PHX
+							else begin dc_class = C_NOP; end
+						end
 						else if (dc_mode == M_IMM) begin dc_class = C_NOP; end                  // $C2 NOP #
 						else begin dc_class = C_RMW; dc_alu = ALU_DEC; dc_wr_nz = 1'b1; end
 					end
 					3'b111: begin
 						// INC / NOP($EA) / $FA PLX
 						if (dc_mode == M_ACC) begin dc_class = C_NOP; end                       // $EA NOP
-						else if (dc_mode == M_IMP) begin dc_class = C_PULL; dc_dst = R_X; dc_wr_nz = 1'b1; end // $FA PLX
+						else if (dc_mode == M_IMP) begin
+							if (wdc_mode) begin dc_class = C_PULL; dc_dst = R_X; dc_wr_nz = 1'b1; end // $FA PLX
+							else begin dc_class = C_NOP; end
+						end
 						else if (dc_mode == M_IMM) begin dc_class = C_NOP; end                  // $E2 NOP #
 						else begin dc_class = C_RMW; dc_alu = ALU_INC; dc_wr_nz = 1'b1; end
 					end
 				endcase
 			end
 			// $9E STZ abs,X and $96/$B6 zp,Y and $BE abs,Y adjustments
-			if (ir == 8'h9E) begin dc_class = C_STORE; dc_src = R_Z; dc_mode = M_ABX; dc_alu = ALU_PASS; dc_wr_nz = 1'b0; dc_wr_c = 1'b0; end
-			// $1A INC A / $3A DEC A (cc=10, bbb=110 rows 0/1)
-			if (ir == 8'h1A) begin dc_mode = M_ACC; dc_class = C_TXFR; dc_src = R_A; dc_dst = R_A; dc_alu = ALU_INC; dc_wr_nz = 1'b1; end
-			if (ir == 8'h3A) begin dc_mode = M_ACC; dc_class = C_TXFR; dc_src = R_A; dc_dst = R_A; dc_alu = ALU_DEC; dc_wr_nz = 1'b1; end
-			if (ir == 8'h5A) begin dc_mode = M_IMP; dc_class = C_PUSH; dc_src = R_Y; end   // PHY
-			if (ir == 8'h7A) begin dc_mode = M_IMP; dc_class = C_PULL; dc_dst = R_Y; dc_wr_nz = 1'b1; end // PLY
+			if (ir == 8'h9E) begin
+				dc_mode = M_ABX; dc_alu = ALU_PASS; dc_wr_nz = 1'b0; dc_wr_c = 1'b0;
+				if (wdc_mode) begin dc_class = C_STORE; dc_src = R_Z; end
+				else          begin dc_class = C_NOP;   dc_src = R_NONE; end
+			end
+			// $1A INC A / $3A DEC A / $5A PHY / $7A PLY (65C02 only; 1-byte 2-cycle NOP on NMOS 6502)
+			if (wdc_mode) begin
+				if (ir == 8'h1A) begin dc_mode = M_ACC; dc_class = C_TXFR; dc_src = R_A; dc_dst = R_A; dc_alu = ALU_INC; dc_wr_nz = 1'b1; end
+				if (ir == 8'h3A) begin dc_mode = M_ACC; dc_class = C_TXFR; dc_src = R_A; dc_dst = R_A; dc_alu = ALU_DEC; dc_wr_nz = 1'b1; end
+				if (ir == 8'h5A) begin dc_mode = M_IMP; dc_class = C_PUSH; dc_src = R_Y; end   // PHY
+				if (ir == 8'h7A) begin dc_mode = M_IMP; dc_class = C_PULL; dc_dst = R_Y; dc_wr_nz = 1'b1; end // PLY
+			end
 		end
 		// --------------------------------------------------------------
 		2'b00: begin
@@ -313,25 +331,25 @@ module nmos6502
 				8'h20: begin dc_mode = M_STK; dc_class = C_JSR; end
 				8'h40: begin dc_mode = M_STK; dc_class = C_RTI; end
 				8'h60: begin dc_mode = M_STK; dc_class = C_RTS; end
-				8'h80: begin dc_mode = M_REL; dc_class = C_BRA; end   // BRA
+				8'h80: if (wdc_mode) begin dc_mode = M_REL; dc_class = C_BRA; end else begin dc_mode = M_IMM; dc_class = C_NOP; end // BRA / NMOS NOP #
 				8'hA0: begin dc_class = C_LOAD; dc_dst = R_Y; dc_wr_nz = 1'b1; end // LDY #
 				8'hC0: begin dc_class = C_CMP; dc_alu = ALU_CMP; dc_src = R_Y; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; end // CPY #
 				8'hE0: begin dc_class = C_CMP; dc_alu = ALU_CMP; dc_src = R_X; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; end // CPX #
 				8'h10, 8'h30, 8'h50, 8'h70, 8'h90, 8'hB0, 8'hD0, 8'hF0:
 					begin dc_mode = M_REL; dc_class = C_BRA; end
-				8'h04: begin dc_class = C_TRB; dc_alu = ALU_TSB; end  // TSB zp
-				8'h0C: begin dc_class = C_TRB; dc_alu = ALU_TSB; end  // TSB abs
-				8'h14: begin dc_class = C_TRB; dc_alu = ALU_TRB; dc_mode = M_ZP; end   // TRB zp
-				8'h1C: begin dc_class = C_TRB; dc_alu = ALU_TRB; dc_mode = M_ABS; end  // TRB abs
+				8'h04: if (wdc_mode) begin dc_class = C_TRB; dc_alu = ALU_TSB; end else begin dc_class = C_NOP; dc_mode = M_ZP; end  // TSB zp
+				8'h0C: if (wdc_mode) begin dc_class = C_TRB; dc_alu = ALU_TSB; end else begin dc_class = C_NOP; dc_mode = M_ABS; end // TSB abs
+				8'h14: if (wdc_mode) begin dc_class = C_TRB; dc_alu = ALU_TRB; dc_mode = M_ZP; end else begin dc_class = C_NOP; dc_mode = M_ZPX; end  // TRB zp
+				8'h1C: if (wdc_mode) begin dc_class = C_TRB; dc_alu = ALU_TRB; dc_mode = M_ABS; end else begin dc_class = C_NOP; dc_mode = M_ABX; end // TRB abs
 				8'h24, 8'h2C: begin dc_class = C_BIT; dc_alu = ALU_BIT; end
-				8'h34, 8'h3C: begin dc_class = C_BIT; dc_alu = ALU_BIT; end   // BIT zp,X / abs,X
+				8'h34, 8'h3C: if (wdc_mode) begin dc_class = C_BIT; dc_alu = ALU_BIT; end else begin dc_class = C_NOP; end // BIT zp,X / abs,X
 				8'h44: begin dc_class = C_NOP; dc_mode = M_ZP; end            // NOP zp (3 cyc)
 				8'h54, 8'hD4, 8'hF4: begin dc_class = C_NOP; dc_mode = M_ZPX; end
-				8'h5C: begin dc_class = C_NOP; dc_mode = M_ABS; end           // 8-cycle NOP (approx: abs read)
-				8'hDC, 8'hFC: begin dc_class = C_NOP; dc_mode = M_ABS; end    // 4-cycle NOP abs
-				8'h64: begin dc_class = C_STORE; dc_src = R_Z; end            // STZ zp
-				8'h74: begin dc_class = C_STORE; dc_src = R_Z; end            // STZ zp,X
-				8'h9C: begin dc_class = C_STORE; dc_src = R_Z; dc_mode = M_ABS; end // STZ abs
+				8'h5C: begin dc_class = C_NOP; dc_mode = wdc_mode ? M_ABS : M_ABX; end
+				8'hDC, 8'hFC: begin dc_class = C_NOP; dc_mode = wdc_mode ? M_ABS : M_ABX; end
+				8'h64: if (wdc_mode) begin dc_class = C_STORE; dc_src = R_Z; end else begin dc_class = C_NOP; dc_mode = M_ZP; end  // STZ zp
+				8'h74: if (wdc_mode) begin dc_class = C_STORE; dc_src = R_Z; end else begin dc_class = C_NOP; dc_mode = M_ZPX; end // STZ zp,X
+				8'h9C: if (wdc_mode) begin dc_class = C_STORE; dc_src = R_Z; dc_mode = M_ABS; end else begin dc_class = C_NOP; dc_mode = M_ABS; end // STZ abs
 				8'h84, 8'h8C: begin dc_class = C_STORE; dc_src = R_Y; end     // STY
 				8'h94: begin dc_class = C_STORE; dc_src = R_Y; end            // STY zp,X
 				8'hA4, 8'hAC, 8'hB4: begin dc_class = C_LOAD; dc_dst = R_Y; dc_wr_nz = 1'b1; end // LDY
@@ -340,7 +358,7 @@ module nmos6502
 				8'hE4, 8'hEC: begin dc_class = C_CMP; dc_alu = ALU_CMP; dc_src = R_X; dc_wr_nz = 1'b1; dc_wr_c = 1'b1; end // CPX
 				8'h4C: begin dc_class = C_JMP; dc_mode = M_ABS; end
 				8'h6C: begin dc_class = C_JMP; dc_mode = M_IAB; end
-				8'h7C: begin dc_class = C_JMP; dc_mode = M_IAX; end
+				8'h7C: if (wdc_mode) begin dc_class = C_JMP; dc_mode = M_IAX; end else begin dc_class = C_NOP; dc_mode = M_ABX; end
 				8'h08: begin dc_class = C_PUSH; dc_src = R_P; end   // PHP
 				8'h28: begin dc_class = C_PULL; dc_dst = R_P; end   // PLP
 				8'h48: begin dc_class = C_PUSH; dc_src = R_A; end   // PHA
@@ -358,21 +376,29 @@ module nmos6502
 		// --------------------------------------------------------------
 		2'b11: begin
 			// $x3/$xB: single-cycle NOPs (WDC). $x7: RMB/SMB. $xF: BBR/BBS.
-			if (ir[2]) begin
-				if (ir[3]) begin
-					dc_mode  = M_ZPR;        // $xF BBR/BBS
-					dc_class = C_BBRS;
+			if (wdc_mode) begin
+				if (ir[2]) begin
+					if (ir[3]) begin
+						dc_mode  = M_ZPR;        // $xF BBR/BBS
+						dc_class = C_BBRS;
+					end else begin
+						dc_mode  = M_ZP;         // $x7 RMB/SMB
+						dc_class = C_RSMB;
+					end
 				end else begin
-					dc_mode  = M_ZP;         // $x7 RMB/SMB
-					dc_class = C_RSMB;
+					dc_mode  = M_IMP;
+					dc_class = C_NOP;            // 1-byte 1-cycle NOP
 				end
+				// WAI/STP live in the cc=11 NOP columns ($CB/$DB)
+				if (ir == 8'hCB) begin dc_mode = M_IMP; dc_class = C_WAI; end
+				if (ir == 8'hDB) begin dc_mode = M_IMP; dc_class = C_STP; end
 			end else begin
-				dc_mode  = M_IMP;
-				dc_class = C_NOP;            // 1-byte 1-cycle NOP
+				dc_class = C_NOP;
+				if (ir[2])
+					dc_mode = ir[3] ? M_ABS : M_ZP;
+				else
+					dc_mode = M_IMP;
 			end
-			// WAI/STP live in the cc=11 NOP columns ($CB/$DB)
-			if (ir == 8'hCB) begin dc_mode = M_IMP; dc_class = C_WAI; end
-			if (ir == 8'hDB) begin dc_mode = M_IMP; dc_class = C_STP; end
 		end
 		endcase
 	end
@@ -380,7 +406,7 @@ module nmos6502
 	// Branch condition (ir[7:5] selects flag, ir[5]... classic Bxx)
 	reg branch_taken;
 	always @* begin
-		if (ir == 8'h80) branch_taken = 1'b1;   // BRA
+		if (wdc_mode && ir == 8'h80) branch_taken = 1'b1;   // BRA
 		else begin
 			case (ir[7:6])
 				2'b00: branch_taken = (fl_n == ir[5]);
@@ -398,7 +424,7 @@ module nmos6502
 	// 1-cycle NOPs (datasheet Table 7-1). They retire inside the opcode
 	// fetch itself, so the test has to come off `din` - `ir` only lands
 	// at the edge that ends that cycle.
-	wire nop1_op = (din[1:0] == 2'b11) && !din[2] &&
+	wire nop1_op = wdc_mode && (din[1:0] == 2'b11) && !din[2] &&
 	               (din != 8'hCB) && (din != 8'hDB);
 
 	// NMI is edge-triggered. The real pin is sampled once per bus cycle by
@@ -457,6 +483,62 @@ module nmos6502
 	// Accumulator-mode shifts are not memory referencing and never reach
 	// these states. In NMOS mode the same two states carry the two writes,
 	// so the window is the modify and write cycles either way.
+	// ------------------------------------------------------------------
+	// Sequencer states
+	// ------------------------------------------------------------------
+	localparam [5:0] S_FETCH   = 6'd0;
+	localparam [5:0] S_OP2     = 6'd1;   // second cycle: operand/dummy at PC
+	localparam [5:0] S_ZPX_D   = 6'd2;   // dummy read at un-indexed zp
+	localparam [5:0] S_ABS_HI  = 6'd4;
+	localparam [5:0] S_IDX_FIX = 6'd5;   // page-cross / forced index dummy
+	localparam [5:0] S_IZX_LO  = 6'd6;
+	localparam [5:0] S_IZX_HI  = 6'd7;
+	localparam [5:0] S_IZY_LO  = 6'd8;
+	localparam [5:0] S_IZY_HI  = 6'd9;
+	localparam [5:0] S_READ    = 6'd10;
+	localparam [5:0] S_DEC_FIX = 6'd11;
+	localparam [5:0] S_RMW_M   = 6'd12;  // second read of EA (65C02)
+	localparam [5:0] S_RMW_WR  = 6'd13;
+	localparam [5:0] S_WRITE   = 6'd14;
+	localparam [5:0] S_BRA_ADD = 6'd15;
+	localparam [5:0] S_BRA_FIX = 6'd16;
+	localparam [5:0] S_PUSH    = 6'd17;
+	localparam [5:0] S_PULL_D  = 6'd18;  // dummy stack read at old S
+	localparam [5:0] S_PULL    = 6'd19;
+	localparam [5:0] S_JSR_D   = 6'd20;  // internal stack cycle
+	localparam [5:0] S_JSR_PH  = 6'd21;
+	localparam [5:0] S_JSR_PL  = 6'd22;
+	localparam [5:0] S_JSR_HI  = 6'd23;
+	localparam [5:0] S_RTS_D   = 6'd24;
+	localparam [5:0] S_RTS_PL  = 6'd25;
+	localparam [5:0] S_RTS_PH  = 6'd26;
+	localparam [5:0] S_RTS_INC = 6'd27;  // dummy read at pulled PC, then PC++
+	localparam [5:0] S_RTI_P   = 6'd28;
+	localparam [5:0] S_RTI_PL  = 6'd29;
+	localparam [5:0] S_RTI_PH  = 6'd30;
+	localparam [5:0] S_BRK_PH  = 6'd31;
+	localparam [5:0] S_BRK_PL  = 6'd32;
+	localparam [5:0] S_BRK_P   = 6'd33;
+	localparam [5:0] S_VEC_LO  = 6'd34;
+	localparam [5:0] S_VEC_HI  = 6'd35;
+	localparam [5:0] S_JMP_LO  = 6'd36;  // (abs)/(abs,X) pointer reads
+	localparam [5:0] S_JMP_HI  = 6'd37;
+	localparam [5:0] S_ZPR_RD  = 6'd38;  // BBR/BBS zp data read
+	localparam [5:0] S_ZPR_OFF = 6'd39;  // BBR/BBS offset fetch
+	localparam [5:0] S_ZPR_INT = 6'd40;  // BBR/BBS internal cycle
+	localparam [5:0] S_WAI     = 6'd41;
+	localparam [5:0] S_STP     = 6'd42;
+	localparam [5:0] S_NOP8    = 6'd43;  // $5C filler cycles
+	localparam [5:0] S_JMP_PC  = 6'd44;  // JMP (abs): pointer high re-read
+	localparam [5:0] S_ZPR_M   = 6'd45;  // BBR/BBS second zp read
+	localparam [5:0] S_ZPR_FIX = 6'd46;  // BBR/BBS branch page fix
+
+	reg [5:0] state;
+	reg [2:0] nop8_cnt;
+	reg       idx_carry;      // page-cross flag from indexed low-byte add
+	reg       int_i_mask;     // I as seen by the interrupt sampler
+	reg [7:0] idx_reg;        // X or Y for the active indexed mode
+
 	wire ml_locked = (dc_class == C_RMW) || (dc_class == C_TRB) ||
 	                 (dc_class == C_RSMB);
 	assign ml_n = !(ml_locked && ((state == S_RMW_M) || (state == S_RMW_WR)));
@@ -537,6 +619,7 @@ module nmos6502
 	wire       alu_c, alu_vf, alu_nf, alu_zf;
 
 	nmos6502_alu alu (
+		.wdc_mode(wdc_mode),
 		.op(alu_sel),
 		.a(alu_a),
 		.b(alu_b),
@@ -566,72 +649,6 @@ module nmos6502
 	// ------------------------------------------------------------------
 	// Sequencer
 	// ------------------------------------------------------------------
-	localparam [5:0] S_FETCH   = 6'd0;
-	localparam [5:0] S_OP2     = 6'd1;   // second cycle: operand/dummy at PC
-	localparam [5:0] S_ZPX_D   = 6'd2;   // dummy read at un-indexed zp
-	localparam [5:0] S_ABS_HI  = 6'd4;
-	localparam [5:0] S_IDX_FIX = 6'd5;   // page-cross / forced index dummy
-	localparam [5:0] S_IZX_LO  = 6'd6;
-	localparam [5:0] S_IZX_HI  = 6'd7;
-	localparam [5:0] S_IZY_LO  = 6'd8;
-	localparam [5:0] S_IZY_HI  = 6'd9;
-	localparam [5:0] S_READ    = 6'd10;
-	// Decimal ADC/SBC extra cycle. Every 65C02 branch spends it, and the
-	// Rockwell part is no exception - its own datasheet's enhancement table
-	// reads "Flags after decimal operation: Valid flag adds one additional
-	// cycle", and its opcode matrix daggers every ADC/SBC entry with "Add 1
-	// to N if in decimal mode". W65C02S datasheet Table 7-1 says the same
-	// ("Valid flags. One additional cycle"), 6502.org's Decimal Mode 3.2.3
-	// spells out SED / ADC #$00 as 3 cycles on the 65C02 against 2 on the
-	// 6502 and 65816, and the SingleStepTests sets show 3 cycles with D=1
-	// on the WDC, Rockwell AND Synertek parts alike.
-	// The address those vectors record for the cycle is one fixed constant
-	// per file ($007F/$0059/$0056, the same for all 10,000 tests whatever
-	// PC is), so it carries no information; the re-read at PC that this
-	// state drives is the conventional model. Not taken when WDC_MODE = 0.
-	localparam [5:0] S_DEC_FIX = 6'd11;
-	localparam [5:0] S_RMW_M   = 6'd12;  // second read of EA (65C02)
-	localparam [5:0] S_RMW_WR  = 6'd13;
-	localparam [5:0] S_WRITE   = 6'd14;
-	localparam [5:0] S_BRA_ADD = 6'd15;
-	localparam [5:0] S_BRA_FIX = 6'd16;
-	localparam [5:0] S_PUSH    = 6'd17;
-	localparam [5:0] S_PULL_D  = 6'd18;  // dummy stack read at old S
-	localparam [5:0] S_PULL    = 6'd19;
-	localparam [5:0] S_JSR_D   = 6'd20;  // internal stack cycle
-	localparam [5:0] S_JSR_PH  = 6'd21;
-	localparam [5:0] S_JSR_PL  = 6'd22;
-	localparam [5:0] S_JSR_HI  = 6'd23;
-	localparam [5:0] S_RTS_D   = 6'd24;
-	localparam [5:0] S_RTS_PL  = 6'd25;
-	localparam [5:0] S_RTS_PH  = 6'd26;
-	localparam [5:0] S_RTS_INC = 6'd27;  // dummy read at pulled PC, then PC++
-	localparam [5:0] S_RTI_P   = 6'd28;
-	localparam [5:0] S_RTI_PL  = 6'd29;
-	localparam [5:0] S_RTI_PH  = 6'd30;
-	localparam [5:0] S_BRK_PH  = 6'd31;
-	localparam [5:0] S_BRK_PL  = 6'd32;
-	localparam [5:0] S_BRK_P   = 6'd33;
-	localparam [5:0] S_VEC_LO  = 6'd34;
-	localparam [5:0] S_VEC_HI  = 6'd35;
-	localparam [5:0] S_JMP_LO  = 6'd36;  // (abs)/(abs,X) pointer reads
-	localparam [5:0] S_JMP_HI  = 6'd37;
-	localparam [5:0] S_ZPR_RD  = 6'd38;  // BBR/BBS zp data read
-	localparam [5:0] S_ZPR_OFF = 6'd39;  // BBR/BBS offset fetch
-	localparam [5:0] S_ZPR_INT = 6'd40;  // BBR/BBS internal cycle
-	localparam [5:0] S_WAI     = 6'd41;
-	localparam [5:0] S_STP     = 6'd42;
-	localparam [5:0] S_NOP8    = 6'd43;  // $5C filler cycles
-	localparam [5:0] S_JMP_PC  = 6'd44;  // JMP (abs): pointer high re-read
-	localparam [5:0] S_ZPR_M   = 6'd45;  // BBR/BBS second zp read
-	localparam [5:0] S_ZPR_FIX = 6'd46;  // BBR/BBS branch page fix
-
-	reg [5:0] state;
-	reg [2:0] nop8_cnt;
-	reg       idx_carry;      // page-cross flag from indexed low-byte add
-	reg       int_i_mask;     // I as seen by the interrupt sampler
-	reg [7:0] idx_reg;        // X or Y for the active indexed mode
-
 	// Deferred register/flag writeback (applied at instruction end)
 	task automatic do_writeback(input [2:0] dst, input [7:0] val);
 		begin
@@ -840,7 +857,7 @@ module nmos6502
 									do_writeback(dc_dst, alu_result);
 							end
 							addr <= reg_pc + 16'd1;
-							if (WDC_MODE && fl_d &&
+							if (wdc_mode && fl_d &&
 							    (dc_alu == ALU_ADC || dc_alu == ALU_SBC)) begin
 								state <= S_DEC_FIX;
 							end else begin
@@ -997,22 +1014,22 @@ module nmos6502
 						// WDC and Rockwell enhancement tables. Everywhere
 						// else this launches the real access.
 						if (dc_class == C_STORE) begin
-							addr  <= WDC_MODE ? reg_pc : {din, abs_idx_sum[7:0]};
+							addr  <= wdc_mode ? reg_pc : {din, abs_idx_sum[7:0]};
 							state <= S_IDX_FIX;   // stores always take the fix cycle
-						end else if (WDC_MODE && dc_class == C_RMW &&
+						end else if (wdc_mode && dc_class == C_RMW &&
 						             (dc_alu == ALU_ASL || dc_alu == ALU_LSR ||
 						              dc_alu == ALU_ROL || dc_alu == ALU_ROR)) begin
 							addr  <= abs_idx_sum[8] ? reg_pc : {din, abs_idx_sum[7:0]};
 							state <= S_READ;      // W65C02S shift RMW abs,X: 6+p
 						end else if (dc_class == C_RMW || dc_class == C_TRB) begin
-							addr  <= WDC_MODE ? reg_pc : {din, abs_idx_sum[7:0]};
+							addr  <= wdc_mode ? reg_pc : {din, abs_idx_sum[7:0]};
 							state <= S_IDX_FIX;   // INC/DEC abs,X always 7
 						end else begin
-							addr  <= (WDC_MODE && abs_idx_sum[8]) ? reg_pc
+							addr  <= (wdc_mode && abs_idx_sum[8]) ? reg_pc
 							                                      : {din, abs_idx_sum[7:0]};
 							state <= S_READ;      // page cross inserts fix in S_READ
 						end
-					end else if (dc_class == C_NOP && ir == 8'h5C) begin
+					end else if (wdc_mode && dc_class == C_NOP && ir == 8'h5C) begin
 						// "5C bb aa", after fetching its three bytes,
 						// accesses FFbb, and then spends four cycles
 						// accessing FFFF (LLX, "The 6502/65C02/65C816
@@ -1089,10 +1106,10 @@ module nmos6502
 						// Same dummy-cycle rule as abs,X; the last
 						// instruction byte of a 2-byte opcode is PC-1 here.
 						if (dc_class == C_STORE) begin
-							addr  <= WDC_MODE ? pc_dec : {din, izy_idx_sum[7:0]};
+							addr  <= wdc_mode ? pc_dec : {din, izy_idx_sum[7:0]};
 							state <= S_IDX_FIX;
 						end else begin
-							addr  <= (WDC_MODE && izy_idx_sum[8]) ? pc_dec
+							addr  <= (wdc_mode && izy_idx_sum[8]) ? pc_dec
 							                                      : {din, izy_idx_sum[7:0]};
 							state <= S_READ;
 						end
@@ -1116,7 +1133,7 @@ module nmos6502
 								// 65C02: two reads then one write. NMOS:
 								// one read then the unmodified value is
 								// written back before the modified one.
-								if (!WDC_MODE) begin
+								if (!wdc_mode) begin
 									dout <= din;
 									we   <= 1'b1;
 								end
@@ -1133,7 +1150,7 @@ module nmos6502
 							C_NOP: begin
 								addr  <= reg_pc;
 								sync  <= 1'b1;
-								if (ir == 8'h5C) begin
+								if (wdc_mode && ir == 8'h5C) begin
 									addr     <= 16'hFFFF;
 									nop8_cnt <= 3'd4;   // four cycles at $FFFF
 									sync     <= 1'b0;
@@ -1147,7 +1164,7 @@ module nmos6502
 								if (dc_class == C_ALU || dc_class == C_LOAD)
 									do_writeback(dc_dst, alu_result);
 								addr <= reg_pc;
-								if (WDC_MODE && fl_d &&
+								if (wdc_mode && fl_d &&
 								    (dc_alu == ALU_ADC || dc_alu == ALU_SBC)) begin
 									state <= S_DEC_FIX;
 								end else begin
@@ -1339,7 +1356,7 @@ module nmos6502
 					reg_s <= reg_s - 8'd1;
 					fl_i  <= 1'b1;
 					int_i_mask <= 1'b1;           // masking here is immediate
-					if (WDC_MODE) fl_d <= 1'b0;   // 65C02 clears D on interrupt
+					if (wdc_mode) fl_d <= 1'b0;   // 65C02 clears D on interrupt
 					vector_pull <= 1'b1;
 					rst_seq     <= 1'b0;
 					if (rst_seq) begin
@@ -1382,7 +1399,7 @@ module nmos6502
 					// sixth cycle repeats it at the carried address - the
 					// two coincide unless the pointer ended $xxFF. NMOS
 					// keeps the wrapped byte, and (abs,X) never wrapped.
-					if (WDC_MODE && dc_mode == M_IAB) begin
+					if (wdc_mode && dc_mode == M_IAB) begin
 						addr  <= ea + 16'd1;
 						state <= S_JMP_PC;
 					end else begin
@@ -1545,3 +1562,4 @@ module nmos6502
 			 we, sync, vector_pull, dout} : 64'd0;
 
 endmodule
+/* verilator lint_on DECLFILENAME */

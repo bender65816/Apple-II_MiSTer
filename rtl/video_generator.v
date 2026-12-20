@@ -41,7 +41,9 @@ input wire [9:0]  ss_addr,
 input wire [63:0] ss_wdata,
 input wire        ss_wren,
 input wire        machine_ce,
-output wire [63:0] ss_rdata
+output wire [63:0] ss_rdata,
+input wire [12:0] font_b_addr,
+output reg [7:0]  font_b_dout
 );
 
 // IIe signals
@@ -66,23 +68,34 @@ wire [12:0] video_rom_input_addr;
   assign video_rom_input_addr = ioctl_wr ? ioctl_addr[12:0]
                                          : {ROMSWITCH, video_rom_addr};
 
-  // Writable video ROM (spram equivalent; Quartus uses
-  // "rtl/roms/video2.mif", the same content is provided here as
-  // "rtl/roms/video2.hex"). Synchronous read; on a write the new data
-  // appears on the output (spram NEW_DATA behavior).
-  reg [7:0] video_rom [0:8191];
-  reg [7:0] video_rom_q;
-  initial $readmemh("rtl/roms/video2.hex", video_rom);
+  // Dual-port M10K video/character ROM (Port A: video scanout + ioctl load;
+  // Port B: synchronous font lookup).
+  (* ramstyle = "M10K" *) reg [7:0] video_rom [0:8191];
+  reg [7:0] video_rom_raw;
+  reg       video_rom_bypass;
+  reg [7:0] video_rom_bypass_d;
+  initial begin
+    $readmemh("rtl/roms/video2.hex", video_rom);
+    video_rom_bypass   = 1'b0;
+    video_rom_bypass_d = 8'h00;
+  end
 
   always @(posedge CLK_14M) begin
     if (machine_ce && ioctl_wr)
       video_rom[video_rom_input_addr] <= ioctl_data;
-
-    video_rom_q <= (machine_ce && ioctl_wr) ? ioctl_data
-                                             : video_rom[video_rom_input_addr];
+    video_rom_raw <= video_rom[video_rom_input_addr];
   end
 
-  assign video_rom_out = video_rom_q;
+  always @(posedge CLK_14M) begin
+    video_rom_bypass   <= machine_ce && ioctl_wr;
+    video_rom_bypass_d <= ioctl_data;
+  end
+
+  always @(posedge CLK_14M) begin
+    font_b_dout <= video_rom[font_b_addr];
+  end
+
+  assign video_rom_out = video_rom_bypass ? video_rom_bypass_d : video_rom_raw;
 
   always @(posedge CLK_14M) begin
     if (ss_wren && (ss_addr == 10'd7)) begin
@@ -108,5 +121,7 @@ wire [12:0] video_rom_input_addr;
   assign VIDEO = ~video_shiftreg[0];
   assign ss_rdata = (ss_addr == 10'd7) ?
                     {48'd0, video_shiftreg, 8'd0} : 64'd0;
+
+  wire _unused_ok = &{1'b0, ioctl_addr[24:13], ss_wdata[63:16], ss_wdata[7:0]};
 
 endmodule

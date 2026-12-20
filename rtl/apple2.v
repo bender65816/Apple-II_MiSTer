@@ -1,3 +1,5 @@
+`timescale 1ns / 1ps
+
 //-----------------------------------------------------------------------------
 // Top level of an Apple //e
 //
@@ -76,7 +78,9 @@ module apple2(
     Z80_WE,
     CPU_DI,
     VIDEO_DL_OUT,
-    CPU_PHI0_END
+    CPU_PHI0_END,
+    FONT_B_ADDR,
+    FONT_B_DOUT
 );
     input         CLK_14M;		// 14.31818 MHz master clock
     output        CLK_2M;
@@ -152,6 +156,8 @@ module apple2(
     output [7:0]  CPU_DI;          // data to the CPU (D_IN)
     output [7:0]  VIDEO_DL_OUT;    // video latch / floating bus byte
     output        CPU_PHI0_END;    // PHI0 falling-edge CPU commit tick
+    input  [12:0] FONT_B_ADDR;     // dual-port video ROM Port B address
+    output [7:0]  FONT_B_DOUT;     // dual-port video ROM Port B data out
 
     // Clocks
     wire          CLK_7M;
@@ -160,8 +166,11 @@ module apple2(
     wire          CAS_N;
     wire          AX;
     reg           PHASE_ZERO_D;
+    reg           wait_stretched;
     wire          COLOR_REF;
+    wire          CPU_EN_RAW;
     wire          CPU_EN;
+    wire          cpu_bus_strobe;
     wire [63:0]   timing_ss_rdata;
     wire [63:0]   video_ss_rdata;
 
@@ -196,14 +205,10 @@ module apple2(
     wire [7:0]    D_IN;
     wire [7:0]    D_OUT;
     wire [15:0]   A;
-    // nmos6502 (NMOS 6502 core; replaced T65 on 2026-09-04). Source:
-    // rtl/cpu/nmos6502/. Same "one bus access per cycle" model as the wdc65c02
-    // core below; WDC_MODE=0 selects NMOS 6502 bus/flag behavior.
+    // Unified 6502/65C02 core (rtl/cpu/nmos6502/, runtime wdc_mode=cpu).
     wire [15:0]   N6502_A;
     wire [7:0]    N6502_DO;
     wire          N6502_WE;       // active-high write cycle
-    // NMOS-specific / SoC outputs, unused on the Apple II (collected into
-    // nmos6502_unused_ok below so lint stays quiet)
     wire          N6502_SYNC;
     wire          N6502_VECTOR_PULL;
     wire          N6502_ML_N;
@@ -215,20 +220,6 @@ module apple2(
     wire          N6502_RTI_DONE;
     wire          N6502_IN_WAI;
     wire          N6502_IN_STP;
-    // wdc65c02 (W65C02S-style 65C02 core; replaced the top-level cpu_65c02 on
-    // 2026-09-04). Source: rtl/cpu/wdc65c02/. R65Cx2 remains the
-    // differential-test golden.
-    wire [15:0]   N65C02_A;
-    wire [7:0]    N65C02_DO;
-    wire          N65C02_WE;      // active-high write cycle
-    // SoC-specific outputs, unused on the Apple II (collected into
-    // n65c02_unused_ok below so lint stays quiet)
-    wire          N65C02_SYNC;
-    wire          N65C02_VECTOR_PULL;
-    wire          N65C02_INT_SEQ;
-    wire          N65C02_RTI_DONE;
-    wire          N65C02_IN_WAI;
-    wire          N65C02_IN_STP;
     wire          we;
 
     // Main ROM signals
@@ -285,11 +276,18 @@ module apple2(
                     1'b0;
     assign CPU_WE = we;
 
+    initial wait_stretched = 1'b0;
+    assign cpu_bus_strobe = PHASE_ZERO_R & ~wait_stretched & ~STALL;
+
     // ramcard
 
     ramcard ram_card_D(
         .clk(CLK_14M),
         .reset_in(reset),
+        .machine_ce(machine_ce),
+        .bus_strobe(cpu_bus_strobe),
+        .we(we),
+        .inslot(saturn_5_inslot),
         .addr(A),
         .ram_addr(card_addr),
         .card_ram_we(card_ram_we),
@@ -427,7 +425,7 @@ module apple2(
     begin: speaker_ctrl
         if (ss_wren && (ss_addr == 10'd3))
             speaker_sig <= ss_wdata[18];
-        else if (machine_ce && PHASE_ZERO_R == 1'b1 & SPEAKER_SELECT == 1'b1)
+        else if (machine_ce && cpu_bus_strobe && SPEAKER_SELECT == 1'b1)
             speaker_sig <= (~speaker_sig);
     end
 
@@ -437,7 +435,7 @@ module apple2(
             soft_switches <= 8'h00;
         else if (ss_wren && (ss_addr == 10'd3))
             soft_switches <= ss_wdata[7:0];
-        else if (machine_ce && PHASE_ZERO_R == 1'b1 & SOFTSWITCH_SELECT == 1'b1)
+        else if (machine_ce && cpu_bus_strobe && SOFTSWITCH_SELECT == 1'b1)
             soft_switches[(A[3:1])] <= A[0];
     end
 
@@ -483,7 +481,7 @@ module apple2(
                 HRAM_WR_N   <= ss_wdata[21];
                 HRAM_BANK1  <= ss_wdata[22];
             end
-            else if (machine_ce && PHASE_ZERO_R == 1'b1 & HRAM_CONTROL == 1'b1)
+            else if (machine_ce && cpu_bus_strobe && HRAM_CONTROL == 1'b1)
             begin
                 HRAM_BANK1 <= A[3];
                 HRAM_PRE_WR <= A[0] & (~we);
@@ -537,11 +535,14 @@ module apple2(
                 READ_KEY <= ss_wdata[25];
             else if (machine_ce) begin
             READ_KEY <= 1'b0;
-            if (A[15:8] == 8'hC3 & C3ROM == 1'b0)
-                C8ROM <= 1'b1;
-            else if (A == 16'hCFFF)
-                C8ROM <= 1'b0;
-            if (PHASE_ZERO_R == 1'b1 & KEYBOARD_SELECT == 1'b1 & we == 1'b1)
+            if (cpu_bus_strobe)
+            begin
+                if (A[15:8] == 8'hC3 && C3ROM == 1'b0)
+                    C8ROM <= 1'b1;
+                else if (A == 16'hCFFF)
+                    C8ROM <= 1'b0;
+            end
+            if (cpu_bus_strobe && KEYBOARD_SELECT == 1'b1 && we == 1'b1)
                 case (A[3:1])
                     3'b000 :
                         STORE80 <= A[0];
@@ -562,12 +563,13 @@ module apple2(
                     default :
                         ;
                 endcase
-            else if (C01X_SELECT == 1'b1 & we == 1'b0)
+            else if (C01X_SELECT == 1'b1 && we == 1'b0)
                 case (A[3:0])
                     4'h0 :
                         begin
                             SF_D <= AKD;
-                            READ_KEY <= 1'b1;
+                            if (cpu_bus_strobe)
+                                READ_KEY <= 1'b1;
                         end
                     4'h1 :
                         SF_D <= (~HRAM_BANK1);
@@ -602,7 +604,7 @@ module apple2(
                     default :
                         ;
                 endcase
-            else if (C01X_SELECT == 1'b1 & we == 1'b1)
+            else if (cpu_bus_strobe && C01X_SELECT == 1'b1 && we == 1'b1)
                 READ_KEY <= 1'b1;
             end
         end
@@ -678,23 +680,20 @@ module apple2(
         .ss_wdata(ss_wdata),
         .ss_wren(ss_wren),
         .machine_ce(machine_ce),
-        .ss_rdata(video_ss_rdata)
+        .ss_rdata(video_ss_rdata),
+        .font_b_addr(FONT_B_ADDR),
+        .font_b_dout(FONT_B_DOUT)
     );
 
-    assign we = Z80_EN ? Z80_WE : (cpu == 1'b0) ? N6502_WE : N65C02_WE;
-    assign A = Z80_EN ? Z80_A : (cpu == 1'b0) ? N6502_A : N65C02_A;
-    assign D_OUT = Z80_EN ? Z80_DO : (cpu == 1'b0) ? N6502_DO : N65C02_DO;
+    assign we = Z80_EN ? Z80_WE : N6502_WE;
+    assign A = Z80_EN ? Z80_A : N6502_A;
+    assign D_OUT = Z80_EN ? Z80_DO : N6502_DO;
     assign CPU_DI = D_IN;
-    // DBG_DI: data as seen by the NMOS CPU - dout during a write, din during a
-    // read. The nmos6502 core has no T65-style DI loopback, so derive it here.
     assign DBG_DI = N6502_WE ? N6502_DO : D_IN;
-    // The nmos6502 core exposes a savestate bus, not a direct register-file
-    // port; tie the legacy T65 debug readout off (unused by the harness).
     assign DBG_T65_REGS = 64'd0;
     assign DBG_ROM_ADDR = rom_addr;
     assign DBG_ROM_OUT = rom_out;
-    //CPU_EN <= PHASE_ZERO_F; -- not sure why this isn't working??
-    wire CPU_EN_RAW = (PHASE_ZERO_D == 1'b1 & PHASE_ZERO == 1'b0) ? 1'b1 : 1'b0;
+    assign CPU_EN_RAW = (PHASE_ZERO_D == 1'b1 & PHASE_ZERO == 1'b0) ? 1'b1 : 1'b0;
     assign CPU_EN = machine_ce && CPU_EN_RAW;
     assign CPU_PHI0_END = CPU_EN_RAW;
     assign VIDEO_DL_OUT = VIDEO_DL;
@@ -708,25 +707,36 @@ module apple2(
             PHASE_ZERO_D <= PHASE_ZERO;
     end
 
-    // NMOS 6502: nmos6502 core (WDC_MODE=0, one bus access per cycle).
-    //   ce = CPU_EN, rdy = ~CPU_WAIT - the same edge model as the wdc65c02 core
-    //        below, so machine RAM/ROM timing is unchanged.
-    //   so_n tied high (no Set Overflow pin on the Apple II); be=1 (always drive
-    //        the core's address/data/write - the mux below selects the bus).
-    //   stp_nop=1: Apple II has no power switch, so STP ($DB) is a NOP.
-    //   ml_n/phi1o/phi2o/bus_oe/dout_oe are NMOS-specific pins unused here.
+    // Track stretched CPU cycles (CPU_WAIT / STALL holding the CPU across
+    // multiple PHI0 periods) so cpu_bus_strobe fires once per CPU bus cycle.
+    always @(posedge CLK_14M)
+    begin: wait_stretch_track
+        if (reset)
+            wait_stretched <= 1'b0;
+        else if (ss_wren && (ss_addr == 10'd5))
+            wait_stretched <= ss_wdata[22];
+        else if (machine_ce)
+        begin
+            if (CPU_EN_RAW && !((CPU_WAIT && !Z80_EN) || STALL))
+                wait_stretched <= 1'b0;
+            else if (PHASE_ZERO_R && !STALL)
+                wait_stretched <= 1'b1;
+        end
+    end
+
     wire [63:0] nmos6502_ss_rdata;
-    wire nmos6502_unused_ok = &{1'b0, N6502_SYNC, N6502_VECTOR_PULL,
+    wire nmos6502_unused_ok = &{1'b0, COLOR_REF, N6502_SYNC, N6502_VECTOR_PULL,
                                  N6502_ML_N, N6502_PHI1O, N6502_PHI2O,
                                  N6502_BUS_OE, N6502_DOUT_OE,
                                  N6502_INT_SEQ, N6502_RTI_DONE, N6502_IN_WAI,
-                                 N6502_IN_STP, nmos6502_ss_rdata};
-    nmos6502 #(.WDC_MODE(1'b0)) cpu6502(
+                                 N6502_IN_STP};
+    nmos6502 cpu6502(
         .clk(CLK_14M),
         .ce(CPU_EN),
         .ce_n(1'b0),
         .reset(reset),
         .stall(STALL),
+        .wdc_mode(cpu),
         .irq_n(IRQ_n),
         .nmi_n(NMI_n),
         .rdy(~CPU_WAIT),
@@ -750,48 +760,8 @@ module apple2(
         .in_stp(N6502_IN_STP),
         .ss_addr(ss_addr),
         .ss_wdata(ss_wdata),
-        .ss_wren(ss_wren && !cpu),
+        .ss_wren(ss_wren),
         .ss_rdata(nmos6502_ss_rdata)
-    );
-
-    // 65C02: wdc65c02 core (W65C02S-style, one bus access per cycle;
-    // source rtl/cpu/wdc65c02/).
-    //   ce = CPU_EN: the PHASE_ZERO falling-edge pulse; on it the core samples
-    //        din and launches the next cycle's address/write - the exact edge
-    //        R65Cx2's enable used, so machine RAM/ROM timing is unchanged.
-    //   rdy = ~CPU_WAIT replaces the old enable-gating (CPU_EN & ~CPU_WAIT).
-    //   reset is active-HIGH synchronous here (R65Cx2 was active-low).
-    //   stp_nop=1: Apple II has no power switch, so STP ($DB) is a NOP.
-    //   STALL is a real port (OSD pause, wired by apple2_top); the
-    //   savestate bus is still tied off; see PLAN.md section 6.
-    wire [63:0] n65c02_ss_rdata;
-    wire n65c02_unused_ok = &{1'b0, N65C02_SYNC, N65C02_VECTOR_PULL,
-                               N65C02_INT_SEQ, N65C02_RTI_DONE, N65C02_IN_WAI,
-                               N65C02_IN_STP, n65c02_ss_rdata};
-    wdc65c02 #(.WDC_MODE(1'b1)) cpu65c02(
-        .clk(CLK_14M),
-        .ce(CPU_EN),
-        .ce_n(1'b0),
-        .reset(reset),
-        .stall(STALL),
-        .irq_n(IRQ_n),
-        .nmi_n(NMI_n),
-        .rdy(~CPU_WAIT),
-        .stp_nop(1'b1),
-        .addr(N65C02_A),
-        .dout(N65C02_DO),
-        .din(D_IN),
-        .we(N65C02_WE),
-        .sync(N65C02_SYNC),
-        .vector_pull(N65C02_VECTOR_PULL),
-        .int_seq(N65C02_INT_SEQ),
-        .rti_done(N65C02_RTI_DONE),
-        .in_wai(N65C02_IN_WAI),
-        .in_stp(N65C02_IN_STP),
-        .ss_addr(ss_addr),
-        .ss_wdata(ss_wdata),
-        .ss_wren(ss_wren && cpu),
-        .ss_rdata(n65c02_ss_rdata)
     );
 
     // Original Apple had asynchronous ROMs.  We use a synchronous ROM
@@ -813,5 +783,5 @@ module apple2(
                       (ss_addr == 10'd5) ? timing_ss_rdata :
                       (ss_addr == 10'd6) ? timing_ss_rdata :
                       (ss_addr == 10'd7) ? video_ss_rdata :
-                      cpu ? n65c02_ss_rdata : nmos6502_ss_rdata;
+                      nmos6502_ss_rdata;
 endmodule

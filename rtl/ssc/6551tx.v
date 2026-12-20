@@ -46,170 +46,116 @@
 // CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
-//
-// Please report bugs to the author, but before you do so, please
-// make sure that this is not a derivative work and that
-// you have the latest version of this file.
-//
-// The latest version of this file can be found at:
-//      http://groups.yahoo.com/group/CoCo3FPGA
-//
-// File history :
-//
-//  1.0		Full release
-//
-////////////////////////////////////////////////////////////////////////////////
-// Gary Becker
-// gary_L_becker@yahoo.com
 ////////////////////////////////////////////////////////////////////////////////
 
+/* verilator lint_off DECLFILENAME */
 module uart51_tx(
-BAUD_CLK,
-RESET_N,
-TX_DATA,
-TX_START,
-TX_DONE,
-TX_STOP,
-TX_WORD,
-TX_PAR_DIS,
-TX_PARITY,
-CTS,
-TX_BUFFER
+	input            CLK,
+	input            RESET_N,
+	input            BAUD_CE,
+	output reg       TX_DATA,
+	input            TX_START,
+	output reg       TX_DONE,
+	input            TX_STOP,
+	input      [1:0] TX_WORD,
+	input            TX_PAR_DIS,
+	input      [1:0] TX_PARITY,
+	input      [7:0] TX_BUFFER
 );
 
-input					BAUD_CLK;
-input					RESET_N;
-output				TX_DATA;
-reg					TX_DATA;
-input					TX_START;
-output				TX_DONE;
-reg					TX_DONE;
-input					TX_STOP;
-input		[1:0]		TX_WORD;
-input					TX_PAR_DIS;
-input		[1:0]		TX_PARITY;
-input					CTS;
-input		[7:0]		TX_BUFFER;
+reg  [6:0] STATE;
+reg  [2:0] BIT;
 
-reg		[6:0]		STATE;
-reg		[2:0]		BIT;
-wire					PARITY;
+wire [7:0] masked_tx = {
+	TX_BUFFER[7] & (TX_WORD == 2'b00),
+	TX_BUFFER[6] & ~TX_WORD[1],
+	TX_BUFFER[5] & (TX_WORD != 2'b11),
+	TX_BUFFER[4:0]
+};
 
-assign PARITY =	(~TX_PARITY[1]
+wire PARITY = TX_PARITY[1] ? ~TX_PARITY[0] : ((^masked_tx) ^ ~TX_PARITY[0]);
 
-					&	((TX_BUFFER[0] ^ TX_BUFFER[1])
-					^	 (TX_BUFFER[2] ^ TX_BUFFER[3]))
+wire last_data_bit = (BIT == 3'b111) ||
+                     ((TX_WORD == 2'b01) && (BIT == 3'b110)) ||
+                     ((TX_WORD == 2'b10) && (BIT == 3'b101)) ||
+                     ((TX_WORD == 2'b11) && (BIT == 3'b100));
 
-					^	 (TX_BUFFER[4]
-					^   (TX_BUFFER[5] & (TX_WORD != 2'b00)))
+initial begin
+	STATE   = 7'd0;
+	TX_DATA = 1'b1;
+	TX_DONE = 1'b1;
+	BIT     = 3'd0;
+end
 
-					^  ((TX_BUFFER[6] & (TX_WORD[1] == 1'b1))
-					^   (TX_BUFFER[7] & (TX_WORD == 2'b11)))) // clear bit #8 if only 7 bits
-
-					^	  ~TX_PARITY[0];
-
-always @ (negedge BAUD_CLK or negedge RESET_N)
-begin
-	if(!RESET_N)
-	begin
-		STATE <= 7'b0000000;
+always @(posedge CLK) begin
+	if (!RESET_N) begin
+		STATE   <= 7'd0;
 		TX_DATA <= 1'b1;
 		TX_DONE <= 1'b1;
-		BIT <= 3'b000;
-	end
-	else
-	begin
+		BIT     <= 3'd0;
+	end else if (BAUD_CE) begin
 		case (STATE)
-		7'b0000000:
-		begin
-			BIT <= 3'b000;
-			TX_DATA <= 1'b1;
-			if(TX_START == 1'b1)
-			begin
-				TX_DONE <= 1'b0;
-				STATE <= 7'b0000001;
-			end
-		end
-		7'b0000001:									// Start bit
-		begin
-			TX_DATA <= 1'b0;
-			STATE <= 7'b0000010;
-		end
-		7'b0010001:
-		begin
-			TX_DATA <= TX_BUFFER[BIT];
-			STATE <= 7'b0010010;
-		end
-		7'b0100000:
-		begin
-			BIT <= BIT + 3'd1;
-			if((TX_WORD == 2'b00) && (BIT != 3'b111))
-			begin
-				STATE <= 7'b0010001;
-			end
-			else
-			begin
-				if((TX_WORD == 2'b01) && (BIT != 3'b110))
-				begin
-					STATE <= 7'b0010001;
-				end
-				else
-				begin
-					if((TX_WORD == 2'b10) && (BIT != 3'b101))
-					begin
-						STATE <= 7'b0010001;
-					end
-					else
-					begin
-						if((TX_WORD == 2'b11) && (BIT != 3'b100))
-						begin
-							STATE <= 7'b0010001;
-						end
-						else
-						begin
-							if(!TX_PAR_DIS)
-							begin
-								STATE <= 7'b0100001;				// do parity
-							end
-							else
-							begin
-								STATE <= 7'b0110001;				// do stop
-							end
-						end
-					end
+			7'd0: begin
+				BIT     <= 3'd0;
+				TX_DATA <= 1'b1;
+				if (TX_START) begin
+					TX_DATA <= 1'b0;
+					TX_DONE <= 1'b0;
+					STATE   <= 7'd1;
 				end
 			end
-		end
-// Start parity bit
-		7'b0100001:
-		begin
-			TX_DATA <= PARITY;
-			STATE <= 7'b0100010;
-		end
-// start stop
-		7'b0110001:
-		begin
-			TX_DONE <= 1'b1;
-			TX_DATA <= 1'b1;
-			STATE <= 7'b0110010;
-		end
-// end of first stop bit-1
-		7'b0111111:
-		begin
-			if(!TX_STOP)
-				STATE <= 7'b1001111;						// go check for CTS
-			else
-				STATE <= 7'b1000000;
-		end
-		7'b1001111:
-		begin
-			if(!CTS)								// this is not correct for a 6551
-			begin
-				STATE <= 7'b0000000;
+			7'd16: begin
+				// 16 BAUD_CE ticks of Start bit elapsed; drive Data bit 0
+				BIT     <= 3'd0;
+				TX_DATA <= TX_BUFFER[0];
+				STATE   <= 7'd17;
 			end
-		end
-		default: STATE <= STATE + 7'd1;
+			7'd32: begin
+				// 16 BAUD_CE ticks of Data bit BIT elapsed
+				if (!last_data_bit) begin
+					BIT     <= BIT + 3'd1;
+					TX_DATA <= TX_BUFFER[BIT + 3'd1];
+					STATE   <= 7'd17;
+				end else if (!TX_PAR_DIS) begin
+					TX_DATA <= PARITY;
+					STATE   <= 7'd33;
+				end else begin
+					TX_DATA <= 1'b1;
+					STATE   <= 7'd49;
+				end
+			end
+			7'd48: begin
+				// 16 BAUD_CE ticks of Parity bit elapsed; drive Stop bit
+				TX_DATA <= 1'b1;
+				STATE   <= 7'd49;
+			end
+			7'd63: begin
+				// End of 1st Stop bit (tick 15 -> STATE 0 completes tick 16)
+				if (!TX_STOP) begin
+					TX_DONE <= 1'b1;
+					STATE   <= 7'd0;
+				end else begin
+					STATE <= 7'd64;
+				end
+			end
+			7'd71: begin
+				// 1.5 Stop bits for 5-bit word with no parity per R6551 datasheet
+				if ((TX_WORD == 2'b11) && TX_PAR_DIS) begin
+					TX_DONE <= 1'b1;
+					STATE   <= 7'd0;
+				end else begin
+					STATE <= 7'd72;
+				end
+			end
+			7'd79: begin
+				// End of 2nd Stop bit
+				TX_DONE <= 1'b1;
+				STATE   <= 7'd0;
+			end
+			default: STATE <= STATE + 7'd1;
 		endcase
 	end
 end
+
 endmodule
+/* verilator lint_on DECLFILENAME */
